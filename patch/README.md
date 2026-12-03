@@ -4,8 +4,8 @@
   （https://github.com/vllm-project/vllm）。
 - **补丁**：`hetvllm-vllm-v0.29.0.patch`（`git diff --binary`，含运行时代码与回归测试，
   逐文件统计见 `DIFFSTAT.txt`）。
-- **Runtime 来源**：MoLink Runtime 的 `feat/dynamic-pp-window-scheduling` 分支，commit `9fb5a9617a5b72d59cb9411b680d9fb9d80fdab1`。
-  补丁应用后的 Git tree 为 `44409825aa4ff518d2cb301ceb498bdde345bb56`。
+- **Runtime 来源**：MoLink Runtime 的 `feat/dynamic-pp-window-scheduling` 分支，commit `f263ca0ec04c9198f8478d4ae15cb4b48aa21558`。
+  补丁应用后的 Git tree 为 `3820c02a57ac7a8ebbe732c60afa5442ce051299`。
 - 2026-11-15 的基础版本验证见
   [`dynamic-pp-release-0.29.0.json`](../data/validation/dynamic-pp-release-0.29.0.json)。
 - 旧版链路功能的升级验证记录见

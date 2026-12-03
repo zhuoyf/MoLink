@@ -437,10 +437,10 @@ index 0000000000000000000000000000000000000000..082088059485fa90c05b6d69eba11033
 +    main()
 diff --git a/benchmarks/overheads/molink_migration_check.py b/benchmarks/overheads/molink_migration_check.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..f75d3e7383f3fb0a307245394fc5d4905728e2cf
+index 0000000000000000000000000000000000000000..a86f9c6647f6f9fa2ea3f397f20c2512eacd7094
 --- /dev/null
 +++ b/benchmarks/overheads/molink_migration_check.py
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,191 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Check live PP migration, greedy output and KV digests on a serving instance."""
@@ -572,15 +572,21 @@ index 0000000000000000000000000000000000000000..f75d3e7383f3fb0a307245394fc5d490
 +                asyncio.gather(*(event.wait() for event in started)), 120
 +            )
 +            if args.gate:
-+                await rpc(
++                lease = await rpc(
 +                    "/molink/admission",
-+                    dict(action="close", owner="smoke", timeout=120),
++                    dict(action="open", owner="smoke", timeout=120),
 +                )
++                assert lease["enabled"]
 +            try:
 +                report = await move(boundary)
++                if args.gate:
++                    assert report["snapshot"]["migration_admission_gate"]["enabled"]
 +            finally:
 +                if args.gate:
-+                    await rpc("/molink/admission", dict(action="open", owner="smoke"))
++                    lease = await rpc(
++                        "/molink/admission", dict(action="close", owner="smoke")
++                    )
++                    assert not lease["enabled"]
 +            assert report["metrics"]["history_bytes"] > 0, report["metrics"]
 +            assert await asyncio.gather(*requests) == reference, boundary
 +        result = await rpc("/molink/monitor")
