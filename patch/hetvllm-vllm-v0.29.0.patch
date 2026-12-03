@@ -174,10 +174,10 @@ index 0000000000000000000000000000000000000000..cc98f8945e08e959466a49c8e8195ff2
 +    main()
 diff --git a/benchmarks/overheads/molink_matrix.py b/benchmarks/overheads/molink_matrix.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..082088059485fa90c05b6d69eba110333eacb14f
+index 0000000000000000000000000000000000000000..f27d996c4e03d14aa17e509795f3863010cd5714
 --- /dev/null
 +++ b/benchmarks/overheads/molink_matrix.py
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,254 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Run the MoLink serving benchmark across models, capacity policies and modes."""
@@ -284,10 +284,7 @@ index 0000000000000000000000000000000000000000..082088059485fa90c05b6d69eba11033
 +                env["VLLM_PP_ADAPTIVE_LOG_DIR"] = str(
 +                    (args.out / f"{name}-adaptive").resolve()
 +                )
-+                detailed = args.diagnostics and mode not in (
-+                    "original",
-+                    "native-matched",
-+                )
++                detailed = args.diagnostics and mode != "original"
 +                env["VLLM_PP_RECONFIGURE_DIAGNOSTICS"] = str(int(detailed))
 +                if mode == "observe":
 +                    env["VLLM_PP_ADAPTIVE_PROFILE"] = str(Path(profile_path).resolve())
@@ -994,7 +991,7 @@ index 0000000000000000000000000000000000000000..0915ee7126b25fa9ec32458741442643
 +        print(json.dumps(row))
 diff --git a/docs/design/pp_reconfiguration.md b/docs/design/pp_reconfiguration.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..20ee23ecaa4b42d903ebcef56b0c64bb6902322e
+index 0000000000000000000000000000000000000000..49957cf947adcf534657bc8f000aee3eccc4a09d
 --- /dev/null
 +++ b/docs/design/pp_reconfiguration.md
 @@ -0,0 +1,262 @@
@@ -1228,8 +1225,8 @@ index 0000000000000000000000000000000000000000..20ee23ecaa4b42d903ebcef56b0c64bb
 +利用率、时钟、温度、KV 容量、请求队列和 Preemption。汇总比例以输出吞吐的重复试验均值计算。
 +原生 KV 物理值按连续 tensor 的 storage 大小计算，MoLink 使用 worker 记录的 slab 大小。
 +
-+详细计数建议单独短测。矩阵加 `--diagnostics` 可在测量前后采集 MoLink 计数和
-+Scheduler Step Time。NCCL kernel 时间使用与主测一致的 serving 配置和独立短测，
++详细计数建议单独短测。矩阵加 `--diagnostics` 可在测量前后采集 MoLink 和
++Native Matched 的计数与 Scheduler Step Time。NCCL kernel 时间使用与主测一致的 serving 配置和独立短测，
 +启动时加入 `--profiler-config '{"profiler":"torch","torch_profiler_dir":"runtime/nccl-trace"}'`，
 +依次调用 `POST /start_profile`、运行 `molink_serving.py`、调用 `POST /stop_profile`，然后执行
 +`.venv/bin/python benchmarks/overheads/molink_summary.py runtime/nccl-trace --nccl-traces`。
@@ -9435,7 +9432,7 @@ index 0000000000000000000000000000000000000000..d8625cb6465b250222d4d37346b15298
 +        write_event(log_dir, action, **result)
 +    return result
 diff --git a/vllm/entrypoints/launchers/api_server/routers.py b/vllm/entrypoints/launchers/api_server/routers.py
-index 39d670c019b7291180ec726b738838c2ec09488a..8858ca076000356ec6d2856e18a8cb4c36778d3e 100644
+index 39d670c019b7291180ec726b738838c2ec09488a..80f3ca47613c859dbcbbc8479eece1e3d556be57 100644
 --- a/vllm/entrypoints/launchers/api_server/routers.py
 +++ b/vllm/entrypoints/launchers/api_server/routers.py
 @@ -1,5 +1,6 @@
@@ -9445,7 +9442,7 @@ index 39d670c019b7291180ec726b738838c2ec09488a..8858ca076000356ec6d2856e18a8cb4c
  from argparse import Namespace
  
  from fastapi import FastAPI
-@@ -31,7 +32,13 @@ def register_api_routers(
+@@ -31,7 +32,17 @@ def register_api_routers(
  
      register_sagemaker_api_router(app, supported_tasks, model_config)
  
@@ -9456,6 +9453,10 @@ index 39d670c019b7291180ec726b738838c2ec09488a..8858ca076000356ec6d2856e18a8cb4c
 +            from vllm.entrypoints.serve.dev.molink.api_router import attach_router
 +
 +            attach_router(app)
++    elif molink_mode == "native-matched" and envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
++        from vllm.entrypoints.serve.dev.molink.api_router import diagnostics
++
++        app.add_api_route("/molink/diagnostics", diagnostics, methods=["GET"])
 +    elif envs.VLLM_SERVER_DEV_MODE:
          from vllm.entrypoints.serve import register_vllm_dev_api_routers
  
