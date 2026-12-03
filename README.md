@@ -14,9 +14,9 @@ instead of the gRPC-based engine fork of v1. It targets one specific problem: wi
 slow link (100 Mbps – 1 Gbps), the activation transfer between stages dominates every step, and the GPUs sit idle.
 
 This branch also includes **dynamic PP**: GPU-aware profiling and partition selection,
-online weight/KV migration, non-contiguous attention, layer stacking, and migration admission control.
-The patch tracks Runtime release commit [`00eef439c3`](https://github.com/zhuoyf/MoLink-runtime/commit/00eef439c33f1c4f5305120d49e3fc042062575a)
-plus the admission validation fix documented in the [release validation](docs/UPGRADE-0.29.0.md#当前动态-pp-版本).
+online weight/KV migration, non-contiguous attention, layer-group KV slabs, and migration admission control.
+PP communication uses native asynchronous handles between migrations.
+The exported Runtime commit and patch tree are recorded in [patch/README.md](patch/README.md).
 The dynamic path supports local Llama, PP2/TP1, BF16, V2, eager execution and Triton Attention.
 
 ## What v2 changes
@@ -89,6 +89,7 @@ The server listens on `127.0.0.1:8000`. It starts with a fixed partition and sup
 For a 32-layer Llama, boundary 18 selects an `18/14` partition. See the
 [dynamic PP guide](docs/REPRODUCE.md#动态-pp单机双-gpu) for profiling, automatic scheduling,
 container shared-memory settings and runtime constraints. TEE support is an extension interface only.
+The same guide points to the runtime overhead matrix and GPU migration checks.
 
 The two-machine link-optimization kit uses Ray and its own cluster configuration.
 Install the patched runtime on both machines, then follow

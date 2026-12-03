@@ -9,7 +9,7 @@
 
 ## 动态 PP：单机双 GPU
 
-先完成第 1 节的基础安装。此路径面向本地 Llama-2-7B，使用 PP2/TP1、
+先完成第 1 节的基础安装。此路径面向本地 Llama-2-7B 与 Llama-3.1-8B，使用 PP2/TP1、
 BF16、V2、eager 和 Triton Attention，在应用补丁后的 vLLM 根目录执行：
 
 ```bash
@@ -53,9 +53,22 @@ Admission Gate 使用有期限的租约控制新请求进入，已运行请求�
 | `native` | 原生 vLLM 执行配置 |
 | `native-matched` | 原生 vLLM 路径，匹配 V2、BF16、eager、Triton Attention、Batch Invariant 和采样器 |
 | `molink-static` | MoLink 在线运行时和分层 KV，关闭监控与控制接口 |
-| `observe` | 只读监控。提供 Profile 时计算候选分层与收益 |
+| `monitor-only` | 采集资源和负载，通过只读接口提供状态 |
+| `observe` | 根据 Profile 计算候选分层和收益，通过只读接口提供状态 |
 | `manual` | 手动迁移及标定 |
 | `adaptive` | 根据 Profile 和窗口预测自动迁移，也支持 Oracle Replay |
+
+### Runtime 开销和迁移回归
+
+在应用补丁后的 vLLM 根目录，`docs/design/pp_reconfiguration.md` 提供独立原生环境、
+两种 KV 容量对照策略、正式启动命令，以及查看、停止与汇总命令。服务矩阵入口是
+`benchmarks/overheads/molink_matrix.py`。每个模型分别标定 Fixed Blocks 与 Fixed Budget
+的 Profile，供 Observe 模式使用。
+
+Manual 服务可通过 `benchmarks/overheads/molink_migration_check.py` 验证空载与带载的
+双向迁移、逻辑 KV 扩缩容、KV digest 和 greedy token。设置
+`VLLM_PP_RECONFIGURE_DIAGNOSTICS=1` 并传入 `--diagnostics` 可同时检查稳态 NCCL
+与 Generation 计数。
 
 ### Profiling 与自动调度
 

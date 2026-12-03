@@ -13,16 +13,992 @@ index 46418c03924e67bfa3c9c3e295ddd5e85fd53c98..c3e2a95462bd4b1639a1e2152a2a1882
 +
 +# Dynamic PP runtime artifacts
 +/runtime/
+diff --git a/benchmarks/attention_benchmarks/molink_addressed.py b/benchmarks/attention_benchmarks/molink_addressed.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc98f8945e08e959466a49c8e8195ff2beff809c
+--- /dev/null
++++ b/benchmarks/attention_benchmarks/molink_addressed.py
+@@ -0,0 +1,153 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Compare contiguous and address-based Triton KV reads and writes."""
++
++import argparse
++import itertools
++import json
++import time
++from functools import partial
++from pathlib import Path
++from types import SimpleNamespace
++
++import torch
++
++from vllm.distributed.pp_reconfigure.cache import StackedKVCache
++from vllm.v1.attention.backends.triton_attn import (
++    MIN_LAUNCH_GRID_SIZE_2D,
++    NUM_PAR_SOFTMAX_SEGMENTS,
++    TritonAttentionImpl,
++    TritonAttentionMetadata,
++)
++from vllm.v1.kv_cache_interface import FullAttentionSpec
++
++BLOCK = 16
++HEAD = 128
++QUERY_HEADS = 32
++
++
++def time_calls(function, repeats):
++    function()
++    torch.cuda.synchronize()
++    begin = torch.cuda.Event(enable_timing=True)
++    end = torch.cuda.Event(enable_timing=True)
++    begin.record()
++    started = time.perf_counter()
++    for _ in range(repeats):
++        function()
++    host_us = (time.perf_counter() - started) * 1e6 / repeats
++    end.record()
++    end.synchronize()
++    return {"device_us": begin.elapsed_time(end) * 1000 / repeats, "host_us": host_us}
++
++
++@torch.inference_mode()
++def run_case(kv_heads, batch, context, repeats):
++    device = torch.device("cuda")
++    dtype = torch.bfloat16
++    spec = FullAttentionSpec(
++        block_size=BLOCK, num_kv_heads=kv_heads, head_size=HEAD, dtype=dtype
++    )
++    blocks_per_request = context // BLOCK
++    blocks = batch * blocks_per_request + 1
++    table = (torch.randperm(blocks - 1, dtype=torch.int32, device=device) + 1).view(
++        batch, blocks_per_request
++    )
++    native = torch.zeros(
++        (blocks, kv_heads, BLOCK, 2 * HEAD), device=device, dtype=dtype
++    )
++    names = [f"model.layers.{i}.self_attn.attn" for i in range(2)]
++    pool = StackedKVCache(names, spec, blocks, device)
++    handle = pool.handles[names[0]]
++    attention = TritonAttentionImpl(
++        QUERY_HEADS, HEAD, HEAD**-0.5, kv_heads, None, None, "auto"
++    )
++    scale = torch.ones((), device=device)
++    layer = SimpleNamespace(_k_scale=scale, _v_scale=scale)
++    threshold = MIN_LAUNCH_GRID_SIZE_2D // kv_heads
++    segments = NUM_PAR_SOFTMAX_SEGMENTS
++    partial_shape = (threshold, QUERY_HEADS, segments)
++    partial_output = torch.empty((*partial_shape, HEAD), device=device)
++    partial_max = torch.empty(partial_shape, device=device)
++    partial_expsum = torch.empty_like(partial_max)
++    seq_lens = torch.full((batch,), context, dtype=torch.int32, device=device)
++
++    for phase in ("decode", "prefill", "mixed"):
++        if phase == "mixed" and batch == 1:
++            continue
++        lengths = [
++            1 if phase == "decode" or (phase == "mixed" and i % 2 == 0) else 128
++            for i in range(batch)
++        ]
++        starts = list(itertools.accumulate(lengths, initial=0))
++        positions = [
++            torch.arange(context - length, context, device=device) for length in lengths
++        ]
++        slots = torch.cat(
++            [
++                table[i, pos // BLOCK] * BLOCK + pos % BLOCK
++                for i, pos in enumerate(positions)
++            ]
++        )
++        count = starts[-1]
++        query = torch.randn((count, QUERY_HEADS, HEAD), device=device, dtype=dtype)
++        key = torch.randn((count, kv_heads, HEAD), device=device, dtype=dtype)
++        value = torch.randn_like(key)
++        metadata = TritonAttentionMetadata(
++            num_actual_tokens=count,
++            max_query_len=max(lengths),
++            query_start_loc=torch.tensor(starts, dtype=torch.int32, device=device),
++            max_seq_len=context,
++            seq_lens=seq_lens,
++            block_table=table,
++            slot_mapping=slots,
++            seq_threshold_3D=threshold,
++            num_par_softmax_segments=segments,
++            softmax_segm_output=partial_output,
++            softmax_segm_max=partial_max,
++            softmax_segm_expsum=partial_expsum,
++            causal=True,
++            use_cascade=False,
++            common_prefix_len=0,
++            cu_prefix_query_lens=None,
++            prefix_kv_lens=None,
++            suffix_kv_lens=None,
++        )
++        row = dict(kv_heads=kv_heads, batch=batch, context=context, phase=phase)
++        outputs = []
++        for name, cache in (("contiguous", native), ("addressed", handle)):
++            output = torch.empty_like(query)
++            write = time_calls(
++                partial(attention.do_kv_cache_update, layer, key, value, cache, slots),
++                repeats,
++            )
++            read = time_calls(
++                partial(
++                    attention.forward, layer, query, key, value, cache, metadata, output
++                ),
++                repeats,
++            )
++            outputs.append(output)
++            row[name] = dict(write=write, read=read)
++        torch.testing.assert_close(outputs[0], outputs[1])
++        yield row
++    pool.handles.clear()
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--out", type=Path, required=True)
++    parser.add_argument("--repeats", type=int, default=10)
++    args = parser.parse_args()
++    if args.repeats < 1:
++        parser.error("--repeats must be positive")
++    torch.manual_seed(1234)
++    shapes = itertools.product((32, 8), (1, 8, 16, 32, 64), (128, 1024, 2048, 4096))
++    with args.out.open("w") as stream:
++        for heads, batch, context in shapes:
++            for row in run_case(heads, batch, context, args.repeats):
++                print(json.dumps(row), file=stream, flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/benchmarks/overheads/molink_matrix.py b/benchmarks/overheads/molink_matrix.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f27d996c4e03d14aa17e509795f3863010cd5714
+--- /dev/null
++++ b/benchmarks/overheads/molink_matrix.py
+@@ -0,0 +1,254 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Run the MoLink serving benchmark across models, capacity policies and modes."""
++
++import argparse
++import asyncio
++import json
++import os
++import re
++import signal
++import subprocess
++import time
++import urllib.error
++import urllib.request
++from contextlib import contextmanager, suppress
++from pathlib import Path
++
++from molink_serving import measure
++
++MODES = ("original", "native-matched", "molink-static", "monitor-only", "observe")
++POLICIES = ("fixed-blocks", "fixed-budget")
++
++
++@contextmanager
++def serve(command, env, log_path, url):
++    with log_path.open("w") as log:
++        server = subprocess.Popen(
++            command, env=env, stdout=log, stderr=log, start_new_session=True
++        )
++    try:
++        deadline = time.monotonic() + 600
++        while time.monotonic() < deadline and server.poll() is None:
++            try:
++                with urllib.request.urlopen(f"{url}/health", timeout=2):
++                    break
++            except (OSError, urllib.error.URLError):
++                time.sleep(1)
++        else:
++            raise RuntimeError(f"server failed to become ready ({log_path})")
++        yield
++    finally:
++        with suppress(ProcessLookupError):
++            os.killpg(server.pid, signal.SIGTERM)
++        try:
++            server.wait(timeout=45)
++        except subprocess.TimeoutExpired:
++            with suppress(ProcessLookupError):
++                os.killpg(server.pid, signal.SIGKILL)
++            server.wait()
++
++
++def cache_capacity(log_path, model_path, mode):
++    log = log_path.read_text()
++    tokens = re.search(r"GPU KV cache size: ([\d,]+) tokens", log)
++    if tokens is None:
++        raise RuntimeError(f"KV capacity missing from {log_path}")
++    blocks = int(tokens[1].replace(",", "")) // 16
++    if mode in ("original", "native-matched"):
++        model = json.loads((Path(model_path) / "config.json").read_text())
++        heads = model.get("num_key_value_heads", model["num_attention_heads"])
++        head_size = model.get(
++            "head_dim", model["hidden_size"] // model["num_attention_heads"]
++        )
++        logical_bytes = blocks * 16 * model["num_hidden_layers"] * heads * head_size * 4
++        physical_bytes = logical_bytes
++    else:
++        slabs = re.findall(
++            r"MoLink KV slabs: blocks=\d+, logical_bytes=(\d+), physical_bytes=(\d+)",
++            log,
++        )
++        if len(slabs) != 2:
++            raise RuntimeError(f"expected both PP slab allocations in {log_path}")
++        logical_bytes, physical_bytes = (sum(map(int, col)) for col in zip(*slabs))
++    return {
++        "blocks": blocks,
++        "logical_bytes": logical_bytes,
++        "physical_bytes": physical_bytes,
++        "efficiency": logical_bytes / physical_bytes,
++    }
++
++
++def run(args):
++    args.url = f"http://127.0.0.1:{args.port}"
++    args.out.mkdir(parents=True, exist_ok=False)
++    (args.out / "config.json").write_text(
++        json.dumps(vars(args), default=str, indent=2) + "\n"
++    )
++    env = {
++        **os.environ,
++        "MOLINK_PORT": str(args.port),
++        "VLLM_PP_LAYER_PARTITION": "16,16",
++    }
++    env.setdefault("CUDA_VISIBLE_DEVICES", "0,1")
++    for model_path, blocks_profile, budget_profile in args.model_profile:
++        args.model = Path(model_path).name
++        for policy in args.policies:
++            profile_path = (
++                blocks_profile if policy == "fixed-blocks" else budget_profile
++            )
++            for mode in args.modes:
++                name = f"{args.model}-{policy}-{mode}"
++                log_path = args.out / f"{name}.log"
++                env["MOLINK_MODE"] = mode
++                env["VLLM_PP_ADAPTIVE_LOG_DIR"] = str(
++                    (args.out / f"{name}-adaptive").resolve()
++                )
++                detailed = args.diagnostics and mode != "original"
++                env["VLLM_PP_RECONFIGURE_DIAGNOSTICS"] = str(int(detailed))
++                if mode == "observe":
++                    env["VLLM_PP_ADAPTIVE_PROFILE"] = str(Path(profile_path).resolve())
++                common = [
++                    str(Path(model_path).resolve()),
++                    "--served-model-name",
++                    args.model,
++                    "--max-model-len",
++                    str(args.max_model_len),
++                    "--max-num-seqs",
++                    str(max(args.concurrencies)),
++                    "--max-num-batched-tokens",
++                    str(args.max_batched_tokens),
++                    "--block-size",
++                    "16",
++                    "--gpu-memory-utilization",
++                    str(args.gpu_memory_utilization),
++                    "--no-enable-prefix-caching",
++                ]
++                if policy == "fixed-blocks":
++                    common += ["--num-gpu-blocks-override", str(args.fixed_blocks)]
++                if mode == "original":
++                    original_env = {
++                        k: v
++                        for k, v in env.items()
++                        if not k.startswith(("MOLINK_", "HETVLLM_", "VLLM_PP_"))
++                        and k
++                        not in (
++                            "VLLM_USE_V2_MODEL_RUNNER",
++                            "VLLM_BATCH_INVARIANT",
++                            "VLLM_USE_FLASHINFER_SAMPLER",
++                        )
++                    }
++                    original_env["VLLM_PP_LAYER_PARTITION"] = "16,16"
++                    command = [
++                        str(args.original_python.resolve()),
++                        "-I",
++                        "-m",
++                        "vllm.entrypoints.cli.main",
++                        "serve",
++                        *common,
++                        "--host",
++                        "127.0.0.1",
++                        "--port",
++                        str(args.port),
++                        "--tensor-parallel-size",
++                        "1",
++                        "--pipeline-parallel-size",
++                        "2",
++                        "--distributed-executor-backend",
++                        "mp",
++                        "--dtype",
++                        "bfloat16",
++                        "--generation-config",
++                        "vllm",
++                    ]
++                    server_env = original_env
++                else:
++                    command = ["bash", "scripts/serve.sh", *common]
++                    server_env = env
++                if args.shm_dir:
++                    command = [
++                        "proot",
++                        "-b",
++                        f"{args.shm_dir.resolve()}:/dev/shm",
++                        *command,
++                    ]
++                print(f"Starting {name}", flush=True)
++                with serve(command, server_env, log_path, args.url):
++                    capacity = cache_capacity(log_path, model_path, mode)
++                    for input_len in args.input_lengths:
++                        for concurrency in args.concurrencies:
++                            cell = argparse.Namespace(
++                                **{
++                                    **vars(args),
++                                    "input_len": input_len,
++                                    "concurrency": concurrency,
++                                    "diagnostics": detailed,
++                                }
++                            )
++                            for repeat in range(args.repeats):
++                                prefix = f"{name}-i{input_len}-c{concurrency}"
++                                result = asyncio.run(measure(cell))
++                                result.update(
++                                    mode=mode,
++                                    policy=policy,
++                                    repeat=repeat,
++                                    kv_capacity=capacity,
++                                )
++                                result_path = args.out / f"{prefix}-r{repeat}.json"
++                                result_path.write_text(
++                                    json.dumps(result, default=str, indent=2) + "\n"
++                                )
++                                print(
++                                    f"{prefix}-r{repeat} "
++                                    f"{result['output_tokens_per_s']:.1f} output tok/s",
++                                    flush=True,
++                                )
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument(
++        "--model-profile",
++        nargs=3,
++        metavar=("MODEL", "FIXED_BLOCKS_PROFILE", "FIXED_BUDGET_PROFILE"),
++        action="append",
++        required=True,
++    )
++    parser.add_argument("--original-python", type=Path, required=True)
++    parser.add_argument(
++        "--shm-dir", type=Path, help="Back /dev/shm with this directory"
++    )
++    parser.add_argument("--out", type=Path, required=True)
++    parser.add_argument("--port", type=int, default=8000)
++    parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
++    parser.add_argument("--policies", nargs="+", choices=POLICIES, default=POLICIES)
++    parser.add_argument("--input-lengths", nargs="+", type=int, default=(128, 2048))
++    parser.add_argument("--output-len", type=int, default=256)
++    parser.add_argument("--concurrencies", nargs="+", type=int, default=(8, 32, 64))
++    parser.add_argument("--fixed-blocks", type=int, required=True)
++    parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
++    parser.add_argument("--max-model-len", type=int, default=4096)
++    parser.add_argument("--max-batched-tokens", type=int, default=2048)
++    parser.add_argument("--warmup", type=float, default=30)
++    parser.add_argument("--seconds", type=float, default=120)
++    parser.add_argument("--repeats", type=int, default=3)
++    parser.add_argument("--seed", type=int, default=1234)
++    parser.add_argument("--temperature", type=float, default=0)
++    parser.add_argument("--top-p", type=float, default=1)
++    parser.add_argument("--top-k", type=int, default=-1)
++    parser.add_argument("--diagnostics", action="store_true")
++    parser.add_argument("--request-timeout", type=float, default=120)
++    parser.add_argument("--slo-ttft-ms", type=float, required=True)
++    parser.add_argument("--slo-tpot-ms", type=float, required=True)
++    args = parser.parse_args()
++    if "observe" in args.modes:
++        for _, blocks_profile, budget_profile in args.model_profile:
++            for policy, profile in zip(POLICIES, (blocks_profile, budget_profile)):
++                if policy in args.policies and not Path(profile).is_file():
++                    parser.error(f"{policy} Observe profile unavailable: {profile}")
++    signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
++    run(args)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/benchmarks/overheads/molink_migration_check.py b/benchmarks/overheads/molink_migration_check.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a86f9c6647f6f9fa2ea3f397f20c2512eacd7094
+--- /dev/null
++++ b/benchmarks/overheads/molink_migration_check.py
+@@ -0,0 +1,191 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Check live PP migration, greedy output and KV digests on a serving instance."""
++
++import argparse
++import asyncio
++import json
++import random
++
++import aiohttp
++
++
++async def main(args):
++    specs = [
++        random.Random(i).choices(range(1024, 8192), k=args.input_len)
++        for i in range(args.concurrency)
++    ]
++
++    async with aiohttp.ClientSession(
++        timeout=aiohttp.ClientTimeout(total=240)
++    ) as client:
++
++        async def rpc(path, body=None, expected_status=200):
++            async with client.request(
++                "POST" if body else "GET", args.url + path, json=body
++            ) as response:
++                report = await response.json()
++                assert response.status == expected_status, (
++                    path,
++                    response.status,
++                    report,
++                )
++                return report
++
++        async def text(prompt, started):
++            body = dict(
++                model=args.model,
++                prompt=prompt,
++                max_tokens=args.output_len,
++                temperature=0,
++                ignore_eos=True,
++                stream=True,
++                return_token_ids=True,
++            )
++            tokens = []
++            done = False
++            async with client.post(args.url + "/v1/completions", json=body) as response:
++                response.raise_for_status()
++                async for line in response.content:
++                    if not line.startswith(b"data: "):
++                        continue
++                    if line.strip() == b"data: [DONE]":
++                        done = True
++                        break
++                    for choice in json.loads(line[6:])["choices"]:
++                        tokens.extend(choice.get("token_ids") or ())
++                    if tokens:
++                        started.set()
++            assert done and len(tokens) == args.output_len
++            return tokens
++
++        async def move(boundary):
++            report = await rpc(
++                "/molink/reconfigure",
++                dict(boundary=boundary, mode="async", verify_kv=True),
++            )
++            assert report["status"] == "resumed" and report["boundary"] == boundary
++            assert len({w["kv_digest"] for w in report["kv_verification"]}) == 1
++            print(
++                json.dumps(
++                    {
++                        "boundary": boundary,
++                        "total_ms": report["total_ms"],
++                        "pause_ms": report["pause_ms"],
++                        "peak_allocated_bytes": [
++                            w.get("peak_allocated_bytes")
++                            for w in report["load_and_transfer"]
++                        ],
++                        **report["metrics"],
++                    }
++                ),
++                flush=True,
++            )
++            return report
++
++        async def idle_counters():
++            report = await rpc("/molink/diagnostics")
++            scheduler = report["scheduler"]
++            counters = {
++                "generation_full_scans": scheduler["generation_full_scans"],
++                "generation_payload_bytes": scheduler["generation_payload_bytes"],
++            }
++            for worker in report["workers"]:
++                assert worker["communication_state"] == "IDLE"
++                for key in (
++                    "migration_mutex_acquisitions",
++                    "migration_event_synchronizations",
++                    "migration_handle_waits",
++                    "migration_events_created",
++                ):
++                    counters[f"stage{worker['stage']}_{key}"] = worker[key]
++            return counters
++
++        before = await rpc("/molink/monitor")
++        actual = before["num_blocks"]
++        if args.resize:
++            shrunk = await rpc("/molink/resize_kv", dict(num_blocks=actual * 2 // 3))
++            restored = await rpc("/molink/resize_kv", dict(num_blocks=actual))
++            print(
++                json.dumps({"resize": [shrunk["workers"], restored["workers"]]}),
++                flush=True,
++            )
++        await rpc("/molink/reconfigure", dict(boundary=0, mode="async"), 409)
++        initial_idle = await idle_counters() if args.diagnostics else None
++        reference = await asyncio.gather(
++            *(text(prompt, asyncio.Event()) for prompt in specs)
++        )
++        if args.diagnostics:
++            assert await idle_counters() == initial_idle
++        for boundary in args.empty_boundaries:
++            await move(boundary)
++        for boundary in args.loaded_boundaries:
++            started = [asyncio.Event() for _ in specs]
++            requests = [
++                asyncio.create_task(text(prompt, event))
++                for prompt, event in zip(specs, started)
++            ]
++            await asyncio.wait_for(
++                asyncio.gather(*(event.wait() for event in started)), 120
++            )
++            if args.gate:
++                lease = await rpc(
++                    "/molink/admission",
++                    dict(action="open", owner="smoke", timeout=120),
++                )
++                assert lease["enabled"]
++            try:
++                report = await move(boundary)
++                if args.gate:
++                    assert report["snapshot"]["migration_admission_gate"]["enabled"]
++            finally:
++                if args.gate:
++                    lease = await rpc(
++                        "/molink/admission", dict(action="close", owner="smoke")
++                    )
++                    assert not lease["enabled"]
++            assert report["metrics"]["history_bytes"] > 0, report["metrics"]
++            assert await asyncio.gather(*requests) == reference, boundary
++        result = await rpc("/molink/monitor")
++        expected = (args.empty_boundaries + args.loaded_boundaries)[-1]
++        assert result["boundary"] == expected and not result["paused"]
++        completed = len(specs) * (1 + len(args.loaded_boundaries))
++        if args.diagnostics:
++            migrated_idle = await idle_counters()
++            final = await asyncio.gather(
++                *(text(prompt, asyncio.Event()) for prompt in specs)
++            )
++            assert final == reference
++            assert await idle_counters() == migrated_idle
++            print(
++                json.dumps({"idle_before": initial_idle, "idle_after": migrated_idle})
++            )
++            completed += len(specs)
++        print(
++            json.dumps(
++                {
++                    "completed": completed,
++                    "boundary": expected,
++                    "num_blocks": result["num_blocks"],
++                }
++            ),
++            flush=True,
++        )
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--url", required=True)
++    parser.add_argument("--model", required=True)
++    parser.add_argument("--input-len", type=int, default=128)
++    parser.add_argument("--output-len", type=int, default=128)
++    parser.add_argument("--concurrency", type=int, default=4)
++    parser.add_argument("--empty-boundaries", type=int, nargs="*", default=[12, 16])
++    parser.add_argument("--loaded-boundaries", type=int, nargs="*", default=[20, 16])
++    parser.add_argument("--resize", action=argparse.BooleanOptionalAction, default=True)
++    parser.add_argument("--gate", action="store_true")
++    parser.add_argument("--diagnostics", action="store_true")
++    args = parser.parse_args()
++    if not (args.empty_boundaries or args.loaded_boundaries):
++        parser.error("at least one migration boundary is required")
++    asyncio.run(main(args))
+diff --git a/benchmarks/overheads/molink_serving.py b/benchmarks/overheads/molink_serving.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4344608ade54e244cd9d049d6a44eb41c838f5a0
+--- /dev/null
++++ b/benchmarks/overheads/molink_serving.py
+@@ -0,0 +1,225 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Fixed-duration, closed-loop MoLink serving benchmark."""
++
++import argparse
++import asyncio
++import json
++import random
++import statistics
++import time
++from pathlib import Path
++
++import aiohttp
++import numpy as np
++from prometheus_client.parser import text_string_to_metric_families
++
++SERVER_METRICS = (
++    "vllm:num_requests_running",
++    "vllm:num_requests_waiting",
++    "vllm:kv_cache_usage_perc",
++    "vllm:num_preemptions_total",
++    "vllm:prompt_tokens_total",
++)
++
++
++async def scrape(session, url):
++    async with session.get(f"{url}/metrics") as response:
++        response.raise_for_status()
++        body = await response.text()
++    values = {}
++    for family in text_string_to_metric_families(body):
++        for sample in family.samples:
++            if sample.name in SERVER_METRICS:
++                values[sample.name] = values.get(sample.name, 0) + sample.value
++    return values
++
++
++async def gpu_sample():
++    command = await asyncio.create_subprocess_exec(
++        "nvidia-smi",
++        "--query-gpu=index,utilization.gpu,clocks.sm,temperature.gpu,memory.used",
++        "--format=csv,noheader,nounits",
++        stdout=asyncio.subprocess.PIPE,
++    )
++    out, _ = await command.communicate()
++    if command.returncode:
++        raise RuntimeError("nvidia-smi failed")
++    columns = ("index", "utilization_pct", "clock_mhz", "temperature_c", "used_mib")
++    return [dict(zip(columns, map(int, line.split(b",")))) for line in out.splitlines()]
++
++
++async def measure(args):
++    async def diagnostics():
++        async with (
++            aiohttp.ClientSession() as session,
++            session.get(f"{args.url}/molink/diagnostics") as response,
++        ):
++            response.raise_for_status()
++            return await response.json()
++
++    diagnostics_before = await diagnostics() if args.diagnostics else None
++    clock = time.perf_counter
++    start = clock() + args.warmup
++    end = start + args.seconds
++    requests = []
++    samples = []
++    output_tokens = 0
++    completed = 0
++    good = 0
++    outstanding_at_cutoff = 0
++
++    async def request_loop(session, client):
++        nonlocal output_tokens, completed, good, outstanding_at_cutoff
++        rng = random.Random(args.seed + client)
++        while clock() < end:
++            body = {
++                "model": args.model,
++                "prompt": rng.choices(range(1024, 8192), k=args.input_len),
++                "max_tokens": args.output_len,
++                "temperature": args.temperature,
++                "top_p": args.top_p,
++                "top_k": args.top_k,
++                "ignore_eos": True,
++                "stream": True,
++                "return_token_ids": True,
++            }
++            submitted = clock()
++            if submitted >= end:
++                break
++            first = last = None
++            tokens = 0
++            finished = False
++            async with session.post(
++                f"{args.url}/v1/completions", json=body
++            ) as response:
++                if not response.ok:
++                    raise RuntimeError(await response.text())
++                async for line in response.content:
++                    if not line.startswith(b"data: "):
++                        continue
++                    if line.strip() == b"data: [DONE]":
++                        finished = True
++                        break
++                    message = json.loads(line[6:])
++                    if "error" in message:
++                        raise RuntimeError(message["error"])
++                    count = sum(
++                        len(c.get("token_ids") or ()) for c in message["choices"]
++                    )
++                    if count:
++                        now = clock()
++                        first = now if first is None else first
++                        last = now
++                        tokens += count
++                        if start <= now < end:
++                            output_tokens += count
++            if not finished or tokens != args.output_len or first is None:
++                raise RuntimeError(f"incomplete response with {tokens} tokens")
++            done = clock()
++            ttft = 1000 * (first - submitted)
++            tpot = 1000 * (last - first) / max(tokens - 1, 1)
++            completed += start <= done < end
++            good += start <= done < end and (
++                ttft <= args.slo_ttft_ms and tpot <= args.slo_tpot_ms
++            )
++            outstanding_at_cutoff += done >= end
++            if submitted >= start:
++                requests.append(
++                    {
++                        "ttft_ms": ttft,
++                        "tpot_ms": tpot,
++                        "completed_in_window": done < end,
++                    }
++                )
++
++    async def telemetry(session):
++        await asyncio.sleep(max(0, start - clock()))
++        before = await scrape(session, args.url)
++        while clock() < end:
++            now = clock()
++            server, gpus = await asyncio.gather(scrape(session, args.url), gpu_sample())
++            samples.append({"seconds": now - start, "server": server, "gpus": gpus})
++            await asyncio.sleep(max(0, min(2, end - clock())))
++        after = await scrape(session, args.url)
++        return before, after
++
++    timeout = aiohttp.ClientTimeout(total=args.request_timeout)
++    async with (
++        aiohttp.ClientSession(timeout=timeout) as session,
++        asyncio.TaskGroup() as group,
++    ):
++        telemetry_task = group.create_task(telemetry(session))
++        for client in range(args.concurrency):
++            group.create_task(request_loop(session, client))
++
++    before, after = telemetry_task.result()
++    prompt_tokens = (
++        after["vllm:prompt_tokens_total"] - before["vllm:prompt_tokens_total"]
++    )
++    return {
++        "config": {k: v for k, v in vars(args).items() if k != "output"},
++        "completed": completed,
++        "submitted_in_window": len(requests),
++        "unfinished_at_cutoff": outstanding_at_cutoff,
++        "output_tokens": output_tokens,
++        "prompt_tokens": prompt_tokens,
++        "output_tokens_per_s": output_tokens / args.seconds,
++        "total_tokens_per_s": (output_tokens + prompt_tokens) / args.seconds,
++        "requests_per_s": completed / args.seconds,
++        "slo_goodput_per_s": good / args.seconds,
++        "preemptions": (
++            after["vllm:num_preemptions_total"] - before["vllm:num_preemptions_total"]
++        ),
++        **{
++            key: dict(zip(("p50", "p95", "p99"), np.percentile(values, (50, 95, 99))))
++            if (values := [r[key] for r in requests])
++            else None
++            for key in ("ttft_ms", "tpot_ms")
++        },
++        "mean_running": statistics.fmean(
++            s["server"]["vllm:num_requests_running"] for s in samples
++        ),
++        "mean_waiting": statistics.fmean(
++            s["server"]["vllm:num_requests_waiting"] for s in samples
++        ),
++        "diagnostics_before": diagnostics_before,
++        "diagnostics_after": await diagnostics() if args.diagnostics else None,
++        "telemetry": samples,
++        "requests": requests,
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--url", default="http://127.0.0.1:8000")
++    parser.add_argument("--model", required=True)
++    parser.add_argument("--input-len", type=int, required=True)
++    parser.add_argument("--output-len", type=int, default=256)
++    parser.add_argument("--concurrency", type=int, required=True)
++    parser.add_argument("--warmup", type=float, default=30)
++    parser.add_argument("--seconds", type=float, default=120)
++    parser.add_argument("--seed", type=int, default=1234)
++    parser.add_argument("--temperature", type=float, default=0)
++    parser.add_argument("--top-p", type=float, default=1)
++    parser.add_argument("--top-k", type=int, default=-1)
++    parser.add_argument("--diagnostics", action="store_true")
++    parser.add_argument("--request-timeout", type=float, default=120)
++    parser.add_argument("--slo-ttft-ms", type=float, required=True)
++    parser.add_argument("--slo-tpot-ms", type=float, required=True)
++    parser.add_argument("--output", type=Path, required=True)
++    args = parser.parse_args()
++    if (
++        args.warmup < 0
++        or min(args.seconds, args.input_len, args.output_len, args.concurrency) <= 0
++    ):
++        parser.error("lengths, measurement time and concurrency must be positive")
++    result = asyncio.run(measure(args))
++    args.output.write_text(json.dumps(result, indent=2) + "\n")
++    print(
++        f"{result['output_tokens_per_s']:.1f} output tok/s, {result['completed']} done"
++    )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/benchmarks/overheads/molink_summary.py b/benchmarks/overheads/molink_summary.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0915ee7126b25fa9ec3245874144264396b7ab61
+--- /dev/null
++++ b/benchmarks/overheads/molink_summary.py
+@@ -0,0 +1,123 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Summarize measured MoLink runtime overhead cells."""
++
++import argparse
++import gzip
++import json
++from collections import defaultdict
++from pathlib import Path
++from statistics import fmean
++
++COMPARISONS = {
++    "configuration_loss": ("native-matched", "original"),
++    "runtime_loss": ("molink-static", "native-matched"),
++    "monitoring_loss": ("monitor-only", "molink-static"),
++    "prediction_loss": ("observe", "monitor-only"),
++}
++
++
++def summarize(directory):
++    cells = defaultdict(lambda: defaultdict(list))
++    for path in sorted(directory.glob("*-r*.json")):
++        row = json.loads(path.read_text())
++        config = row["config"]
++        key = (
++            config["model"],
++            row["policy"],
++            config["input_len"],
++            config["concurrency"],
++        )
++        cells[key][row["mode"]].append(row)
++
++    for (model, policy, input_len, concurrency), modes in sorted(cells.items()):
++        measurements = {}
++        for mode, rows in modes.items():
++            measurements[mode] = {
++                "trials": len(rows),
++                "kv_capacity": rows[0]["kv_capacity"],
++                **{
++                    key: fmean(row[key] for row in rows)
++                    for key in (
++                        "output_tokens_per_s",
++                        "total_tokens_per_s",
++                        "requests_per_s",
++                        "slo_goodput_per_s",
++                        "preemptions",
++                        "mean_running",
++                        "mean_waiting",
++                    )
++                },
++            }
++            for metric in ("ttft_ms", "tpot_ms"):
++                outcomes = [row[metric] for row in rows if row[metric] is not None]
++                measurements[mode][metric] = (
++                    {
++                        p: fmean(outcome[p] for outcome in outcomes)
++                        for p in ("p50", "p95", "p99")
++                    }
++                    if outcomes
++                    else None
++                )
++            schedulers = [
++                (
++                    row["diagnostics_before"]["scheduler"],
++                    row["diagnostics_after"]["scheduler"],
++                )
++                for row in rows
++                if row.get("diagnostics_before") and row.get("diagnostics_after")
++            ]
++            steps = sum(
++                after["scheduler_steps"] - before["scheduler_steps"]
++                for before, after in schedulers
++            )
++            if steps:
++                step_ns = sum(
++                    after["scheduler_step_ns"] - before["scheduler_step_ns"]
++                    for before, after in schedulers
++                )
++                measurements[mode]["scheduler_step_ms"] = step_ns / steps / 1_000_000
++        losses = {
++            name: 1
++            - measurements[mode]["output_tokens_per_s"]
++            / measurements[baseline]["output_tokens_per_s"]
++            for name, (mode, baseline) in COMPARISONS.items()
++            if mode in measurements
++            and baseline in measurements
++            and measurements[baseline]["output_tokens_per_s"] > 0
++        }
++        yield dict(
++            model=model,
++            policy=policy,
++            input_len=input_len,
++            concurrency=concurrency,
++            modes=measurements,
++            **losses,
++        )
++
++
++def nccl_times(directory):
++    for path in sorted(directory.rglob("*.pt.trace.json*")):
++        open_trace = gzip.open if path.suffix == ".gz" else open
++        with open_trace(path, "rt") as stream:
++            events = json.load(stream)["traceEvents"]
++        kernels = [
++            event["dur"]
++            for event in events
++            if event.get("cat") == "kernel" and "nccl" in event.get("name", "").lower()
++        ]
++        yield {
++            "trace": str(path),
++            "nccl_kernels": len(kernels),
++            "nccl_device_total_ms": sum(kernels) / 1000,
++        }
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("directory", type=Path)
++    parser.add_argument("--nccl-traces", action="store_true")
++    args = parser.parse_args()
++    report = nccl_times if args.nccl_traces else summarize
++    for row in report(args.directory):
++        print(json.dumps(row))
 diff --git a/docs/design/pp_reconfiguration.md b/docs/design/pp_reconfiguration.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..6b26ab37180a7b4490003e54efb319df8fd13823
+index 0000000000000000000000000000000000000000..49957cf947adcf534657bc8f000aee3eccc4a09d
 --- /dev/null
 +++ b/docs/design/pp_reconfiguration.md
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,262 @@
 +# MoLink Runtime
 +
 +基于 **vLLM 0.29.0+molink.cu129** 的动态 Pipeline Parallel 推理运行时。
-+当前动态调度和 Profiling 面向本地 Llama-2-7B、PP=2、TP=1、V2 Model Runner、
++当前动态调度和 Profiling 面向本地 Llama-2-7B 与 Llama-3.1-8B、PP=2、TP=1、V2 Model Runner、
 +BF16、eager 和 Triton Attention。CUDA 内核使用同版本预编译 wheel。
 +
 +保留异构 GPU 状态采集、Profiling、在线成本更新与切分点选择；
@@ -64,7 +1040,8 @@ index 0000000000000000000000000000000000000000..6b26ab37180a7b4490003e54efb319df
 +| `native` | 原生 vLLM PP2，使用原生执行配置 |
 +| `native-matched` | 原生 KV 与推理路径，显式匹配 V2、BF16、eager、Triton Attention、Batch Invariant 和采样器 |
 +| `molink-static` | MoLink 在线运行时和分层 KV，关闭监控与控制接口 |
-+| `observe` | 开启监控与只读接口。提供 Profile 时计算候选分层与收益 |
++| `monitor-only` | 采集资源与负载，通过只读接口提供状态 |
++| `observe` | 根据 Profile 预测候选分层与收益，通过只读接口提供状态 |
 +| `manual` | 开启监控，使用管理接口发起迁移与标定 |
 +| `adaptive` | 加载 Profile 并按策略自动迁移，也可配置 Oracle Replay |
 +
@@ -92,6 +1069,10 @@ index 0000000000000000000000000000000000000000..6b26ab37180a7b4490003e54efb319df
 +| `HETVLLM_RESOURCE_MONITOR=0` | 关闭资源监控和计时采样 |
 +| `HETVLLM_RESOURCE_MONITOR_INTERVAL=2` | worker 资源采样间隔（秒） |
 +| `HETVLLM_RESOURCE_MONITOR_LOG` | 可选节点监控日志目录 |
++| `MOLINK_RESOURCE_MONITOR=0` | 在 Manual 模式下只开启手动控制接口 |
++| `MOLINK_RUNNER_V2`、`MOLINK_EAGER`、`MOLINK_ATTENTION_BACKEND` | Runner、Eager、Attention 配置 |
++| `MOLINK_BATCH_INVARIANT`、`MOLINK_FLASHINFER_SAMPLER` | Native Matched 执行配置消融 |
++| `VLLM_PP_RECONFIGURE_DIAGNOSTICS=1` | 启用 `GET /molink/diagnostics` 和迁移详细计数 |
 +| `VLLM_PP_ADAPTIVE_PROFILE` | 预测调度使用的离线 Profiling 文件 |
 +| `VLLM_PP_ADAPTIVE_MODE` | 调度模式，提供 profile 时默认为 `full` |
 +| `VLLM_PP_ADAPTIVE_CONFIG` | JSON 策略参数，如 `{"horizon":60,"cooldown":30,"min_gain":0.05,"confirm_windows":2}` |
@@ -173,6 +1154,97 @@ index 0000000000000000000000000000000000000000..6b26ab37180a7b4490003e54efb319df
 +`/migration_capacity?boundary=18`、`/admission`；
 +`POST /molink/reconfigure`、`/resize_kv`、`/admission`。
 +Admission Gate 使用有期限的租约，限制新请求进入而让已运行请求排空。
++
++## Runtime 开销
++
++每个 Layer Group 将多个逻辑 block 紧凑地存入同一个 slab，以逻辑 block ID 查询物理地址。
++RTX 3090 Ti 上的默认 PyTorch CUDA 分配器从共享的 20 MiB segment 分配小于 10 MiB 的大池请求。
++对于 512 KiB 和 128 KiB 的 stack payload，独立小块在 Layer Group 退休后仍可能与活跃数据共用
++segment。10 MiB slab 允许整块回收。缩容在已排空的 worker 上填补物理空洞，更新地址表后释放尾部
++slab。KV 容量模型按每个 Layer Group 的整 slab 计费。迁移预检同时扣除入站权重与传输缓冲区，
++并分别使用设备空闲显存、分配器可回收缓存和 KV slab 尺寸。地址表属于运行时元数据。
++
++稳态 PP 通信保留原生异步 handles。开始迁移前，Engine 执行 keep pause 并排空 batch 队列，
++两个 worker 分别清空已提交的 PP 通信，随后启动迁移通信与后台线程。最终 keep pause 等待
++迁移通信结束并清除 pending event，提交后恢复推理。Scheduler 在事务开始时向两端发送完整
++Generation 快照，并按分配变化发送带事务编号和版本的增量。迁移源端用 Scheduler 的物理 slot
++范围和 CoW 目的 block 更新 Dirty Bitmap。
++
++Native Matched 可分别测量 Batch Invariant 和 FlashInfer Sampler。Batch Invariant 为带载迁移提供
++固定的计算路径。MRv2 仅在无 per-request seed、无需处理后 logprobs、且 batch 内没有 greedy
++请求时使用 FlashInfer 的 Top-K/Top-P 分支。在线运行使用 Batch Invariant 和 MRv2 默认采样路径。
++
++CUDA Graph 需要在 drain 后停止 replay，完成权重、层范围及地址表更新后重新 capture。
++捕获涉及输入与输出缓冲区和 GPU allocator graph pool；其时间和显存峰值应计入迁移成本。
++FlashAttention 使用连续的 KV 基址、布局和 block 索引；Layer Group slab 当前通过
++Triton 的地址表传入 KV 读写路径。
++
++### 正式性能矩阵
++
++在独立 Python 3.12 环境安装同版本的原生 CUDA 12.9 wheel。使用同一份依赖锁文件，
++并以充足的共享内存启动对照，例如容器的 `--shm-size=1g`。
++
++```bash
++uv venv --python 3.12 runtime/native-venv
++uv pip install --python runtime/native-venv/bin/python --no-deps \
++  -r requirements/runtime-cu129.txt
++uv pip install --python runtime/native-venv/bin/python --no-deps \
++  'https://github.com/vllm-project/vllm/releases/download/v0.29.0/vllm-0.29.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl'
++uv pip check --python runtime/native-venv/bin/python
++```
++
++对每个模型，在 Manual 模式按两种容量策略各生成一个 Profile。标定与矩阵都使用
++`--block-size 16 --max-model-len 4096 --max-num-seqs 64 --max-num-batched-tokens 2048
++--gpu-memory-utilization 0.8 --no-enable-prefix-caching`。Fixed Blocks 另加
++`--num-gpu-blocks-override 3072`。启动 Manual 服务后，用上面的 Profiling 命令
++分别保存两个模型的 `fixed-blocks/profile.json` 和 `fixed-budget/profile.json`。
++
++```bash
++export CUDA_VISIBLE_DEVICES=0,1 VLLM_PP_LAYER_PARTITION=16,16
++RUN=runtime/overhead-formal
++mkdir -p runtime
++.venv/bin/python benchmarks/overheads/molink_matrix.py \
++  --model-profile /path/to/llama7b runtime/profile/llama7b/fixed-blocks/profile.json \
++    runtime/profile/llama7b/fixed-budget/profile.json \
++  --model-profile /path/to/llama31 runtime/profile/llama31/fixed-blocks/profile.json \
++    runtime/profile/llama31/fixed-budget/profile.json \
++  --original-python runtime/native-venv/bin/python --out "$RUN" \
++  --fixed-blocks 3072 --slo-ttft-ms 1500 --slo-tpot-ms 100 \
++  >"$RUN.log" 2>&1 &
++printf '%s\n' "$!" >"$RUN.pid"
++
++# 查看、停止、汇总
++tail -f "$RUN.log"
++kill -TERM "$(cat "$RUN.pid")"
++.venv/bin/python benchmarks/overheads/molink_summary.py "$RUN"
++```
++
++默认矩阵使用 128/2048 输入、256 输出、8/32/64 并发、30 秒预热、120 秒测量和三次重复。
++每组以固定数量的客户端闭环供给；吞吐只计测量窗口内的流式输出，延迟统计覆盖窗口内提交的
++请求及其排空结果。原始 JSON 记录完成数、窗口结束时在途数、延迟分位数、Goodput、GPU
++利用率、时钟、温度、KV 容量、请求队列和 Preemption。汇总比例以输出吞吐的重复试验均值计算。
++原生 KV 物理值按连续 tensor 的 storage 大小计算，MoLink 使用 worker 记录的 slab 大小。
++
++详细计数建议单独短测。矩阵加 `--diagnostics` 可在测量前后采集 MoLink 和
++Native Matched 的计数与 Scheduler Step Time。NCCL kernel 时间使用与主测一致的 serving 配置和独立短测，
++启动时加入 `--profiler-config '{"profiler":"torch","torch_profiler_dir":"runtime/nccl-trace"}'`，
++依次调用 `POST /start_profile`、运行 `molink_serving.py`、调用 `POST /stop_profile`，然后执行
++`.venv/bin/python benchmarks/overheads/molink_summary.py runtime/nccl-trace --nccl-traces`。
++报告中每个 trace 的 NCCL 时间为该 rank GPU kernel 时长之和。
++
++Attention 微基准使用两种 KV head 配置、请求批次 1/8/16/32/64，以及
++128/1024/2048/4096 token 的上下文。Prefill 采用 128-token chunk，Mixed 批次混合该 chunk
++与单 token Decode。通过 `.venv/bin/python benchmarks/attention_benchmarks/molink_addressed.py
++--out runtime/attention.jsonl` 执行。与 BF16 Batch Invariant 运行匹配时设置
++`VLLM_BATCH_INVARIANT=1`。
++
++Manual 服务可用以下命令验证扩缩容、两种迁移方向、KV digest 和迁移前后的 greedy token。
++需要校验稳态计数时，在服务端开启 `VLLM_PP_RECONFIGURE_DIAGNOSTICS=1`。
++
++```bash
++.venv/bin/python benchmarks/overheads/molink_migration_check.py \
++  --url http://127.0.0.1:8000 --model /path/to/llama --gate --diagnostics
++```
 +
 +## 目录
 +
@@ -397,10 +1469,10 @@ index 0000000000000000000000000000000000000000..1527096096d29a494587c82341ae920a
 +z3-solver==4.15.4.0
 diff --git a/scripts/serve.sh b/scripts/serve.sh
 new file mode 100644
-index 0000000000000000000000000000000000000000..c0458d718470bb0c4810b2115e1cfbc707302e2e
+index 0000000000000000000000000000000000000000..c962cd7934324ddf0a21660434e2335bb41cef4f
 --- /dev/null
 +++ b/scripts/serve.sh
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,127 @@
 +#!/usr/bin/env bash
 +set -euo pipefail
 +ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -410,79 +1482,124 @@ index 0000000000000000000000000000000000000000..c0458d718470bb0c4810b2115e1cfbc7
 +shift
 +
 +mode="${MOLINK_MODE:-}"
-+matched=0
++eager=0
++backend=""
++fail() { printf '%s\n' "$*" >&2; exit 2; }
++
++case "$mode" in
++  native|native-matched)
++    export VLLM_PP_RECONFIGURE_ENABLED=0 VLLM_PP_RECONFIGURE_ONLINE=0
++    export VLLM_SERVER_DEV_MODE=0 HETVLLM_RESOURCE_MONITOR=0
++    unset VLLM_USE_V2_MODEL_RUNNER VLLM_BATCH_INVARIANT VLLM_USE_FLASHINFER_SAMPLER
++    ;;
++  molink-static|monitor-only|observe|manual|adaptive)
++    export VLLM_PP_RECONFIGURE_ENABLED=1 VLLM_PP_RECONFIGURE_ONLINE=1
++    export VLLM_SERVER_DEV_MODE=1 HETVLLM_RESOURCE_MONITOR=1
++    if [[ "$mode" != manual && "$mode" != adaptive ]]; then
++      export VLLM_SERVER_DEV_MODE=0
++    fi
++    if [[ "$mode" == molink-static ]]; then
++      export HETVLLM_RESOURCE_MONITOR=0
++    elif [[ "$mode" == manual ]]; then
++      export HETVLLM_RESOURCE_MONITOR="${MOLINK_RESOURCE_MONITOR:-1}"
++    fi
++    ;;
++  "")
++    export VLLM_PP_RECONFIGURE_ENABLED="${VLLM_PP_RECONFIGURE_ENABLED:-1}"
++    export VLLM_PP_RECONFIGURE_ONLINE="${VLLM_PP_RECONFIGURE_ONLINE:-$VLLM_PP_RECONFIGURE_ENABLED}"
++    export VLLM_SERVER_DEV_MODE="${VLLM_SERVER_DEV_MODE:-$VLLM_PP_RECONFIGURE_ENABLED}"
++    export HETVLLM_RESOURCE_MONITOR="${HETVLLM_RESOURCE_MONITOR:-$VLLM_PP_RECONFIGURE_ENABLED}"
++    ;;
++  *) fail "Invalid MOLINK_MODE '$mode' (native, native-matched, molink-static, monitor-only, observe, manual, adaptive)" ;;
++esac
++
 +if [[ -n "$mode" ]]; then
-+  export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=1
-+  export VLLM_PP_RECONFIGURE_ENABLED=1 VLLM_PP_RECONFIGURE_ONLINE=1
-+  export VLLM_SERVER_DEV_MODE=1 HETVLLM_RESOURCE_MONITOR=1
-+  export VLLM_USE_FLASHINFER_SAMPLER=0 HETVLLM_PP_LINK=0 HETVLLM_TOK_TAIL=0
-+  export HETVLLM_TPC=0 HETVLLM_NET_BW_MBPS=0
++  export HETVLLM_PP_LINK=0 HETVLLM_TOK_TAIL=0 HETVLLM_TPC=0 HETVLLM_NET_BW_MBPS=0
 +  unset HETVLLM_SCHED_CTRL HETVLLM_PP_TRACE HETVLLM_PROF_STEPS HETVLLM_LINK_STATS
 +  case "$mode" in
-+    native|native-matched)
-+      export VLLM_PP_RECONFIGURE_ENABLED=0 VLLM_PP_RECONFIGURE_ONLINE=0
-+      export VLLM_SERVER_DEV_MODE=0 HETVLLM_RESOURCE_MONITOR=0
-+      if [[ "$mode" == native ]]; then
-+        unset VLLM_BATCH_INVARIANT VLLM_USE_FLASHINFER_SAMPLER
-+      else
-+        matched=1
-+      fi
-+      ;;
-+    molink-static)
-+      export VLLM_SERVER_DEV_MODE=0 HETVLLM_RESOURCE_MONITOR=0
-+      ;;
 +    observe)
-+      if [[ -z "${VLLM_PP_ADAPTIVE_PROFILE:-}" && -z "${VLLM_PP_ADAPTIVE_MODE:-}" ]]; then
-+        export VLLM_PP_ADAPTIVE_MODE=static
-+      fi
-+      ;;
-+    manual)
-+      unset VLLM_PP_ADAPTIVE_PROFILE VLLM_PP_ADAPTIVE_MODE
++      [[ -f "${VLLM_PP_ADAPTIVE_PROFILE:-}" ]] || fail "Observe mode requires VLLM_PP_ADAPTIVE_PROFILE"
++      export VLLM_PP_ADAPTIVE_MODE="${VLLM_PP_ADAPTIVE_MODE:-full}"
++      case "$VLLM_PP_ADAPTIVE_MODE" in
++        full|compute-only|compute-kv|cost-aware) ;;
++        *) fail "Observe mode requires a predictive VLLM_PP_ADAPTIVE_MODE" ;;
++      esac
++      unset VLLM_PP_ADAPTIVE_REPLAY
 +      ;;
 +    adaptive)
-+      if [[ -z "${VLLM_PP_ADAPTIVE_PROFILE:-}" && "${VLLM_PP_ADAPTIVE_MODE:-}" != oracle-replay ]]; then
-+        echo "Adaptive mode requires VLLM_PP_ADAPTIVE_PROFILE or oracle-replay" >&2
-+        exit 2
++      if [[ "${VLLM_PP_ADAPTIVE_MODE:-}" == oracle-replay ]]; then
++        [[ -f "${VLLM_PP_ADAPTIVE_REPLAY:-}" ]] || fail "Oracle replay requires VLLM_PP_ADAPTIVE_REPLAY"
++      else
++        [[ -f "${VLLM_PP_ADAPTIVE_PROFILE:-}" ]] || fail "Adaptive mode requires VLLM_PP_ADAPTIVE_PROFILE"
++        unset VLLM_PP_ADAPTIVE_REPLAY
 +      fi
 +      ;;
 +    *)
-+      echo "Invalid MOLINK_MODE '$mode' (native, native-matched, molink-static, observe, manual, adaptive)" >&2
-+      exit 2
++      unset VLLM_PP_ADAPTIVE_PROFILE VLLM_PP_ADAPTIVE_MODE VLLM_PP_ADAPTIVE_CONFIG VLLM_PP_ADAPTIVE_REPLAY
 +      ;;
 +  esac
 +fi
 +
-+export VLLM_USE_V2_MODEL_RUNNER="${VLLM_USE_V2_MODEL_RUNNER:-1}"
-+export VLLM_PP_RECONFIGURE_ENABLED="${VLLM_PP_RECONFIGURE_ENABLED:-1}"
-+export VLLM_SERVER_DEV_MODE="${VLLM_SERVER_DEV_MODE:-$VLLM_PP_RECONFIGURE_ENABLED}"
-+export VLLM_PP_RECONFIGURE_ONLINE="${VLLM_PP_RECONFIGURE_ONLINE:-$VLLM_PP_RECONFIGURE_ENABLED}"
 +if [[ "$VLLM_PP_RECONFIGURE_ENABLED" == 0 ]]; then
 +  export VLLM_PP_RECONFIGURE_ONLINE=0
 +fi
-+export VLLM_PP_RECONFIGURE_KV_TRANSPORT="${VLLM_PP_RECONFIGURE_KV_TRANSPORT:-pp}"
-+export VLLM_PP_RECONFIGURE_STACK_SIZE="${VLLM_PP_RECONFIGURE_STACK_SIZE:-2}"
 +if [[ "$mode" != native ]]; then
-+  export VLLM_BATCH_INVARIANT="${VLLM_BATCH_INVARIANT:-$VLLM_PP_RECONFIGURE_ONLINE}"
-+  export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
++  export VLLM_USE_V2_MODEL_RUNNER="${MOLINK_RUNNER_V2:-${VLLM_USE_V2_MODEL_RUNNER:-1}}"
++  invariant="$VLLM_PP_RECONFIGURE_ONLINE"
++  [[ "$mode" != native-matched ]] || invariant=1
++  export VLLM_BATCH_INVARIANT="${MOLINK_BATCH_INVARIANT:-${VLLM_BATCH_INVARIANT:-$invariant}}"
++  export VLLM_USE_FLASHINFER_SAMPLER="${MOLINK_FLASHINFER_SAMPLER:-${VLLM_USE_FLASHINFER_SAMPLER:-0}}"
 +fi
++if [[ "$VLLM_PP_RECONFIGURE_ENABLED" == 1 || "$mode" == native-matched ]]; then
++  eager=1
++fi
++if [[ "$VLLM_PP_RECONFIGURE_ONLINE" == 1 || "$mode" == native-matched ]]; then
++  backend=TRITON_ATTN
++fi
++eager="${MOLINK_EAGER:-$eager}"
++backend="${MOLINK_ATTENTION_BACKEND:-$backend}"
++if [[ "$VLLM_PP_RECONFIGURE_ONLINE" == 1 ]] &&
++   [[ "$VLLM_USE_V2_MODEL_RUNNER" != 1 || "$VLLM_BATCH_INVARIANT" != 1 ||
++      "$VLLM_USE_FLASHINFER_SAMPLER" != 0 || "$eager" != 1 || "$backend" != TRITON_ATTN ]]; then
++  fail "Online migration requires V2, eager, batch invariance, TRITON_ATTN and the default sampler"
++fi
++[[ "$eager" == 0 || "$eager" == 1 ]] || fail "MOLINK_EAGER must be 0 or 1"
++for key in VLLM_PP_RECONFIGURE_ENABLED VLLM_PP_RECONFIGURE_ONLINE VLLM_PP_RECONFIGURE_DIAGNOSTICS \
++  VLLM_USE_V2_MODEL_RUNNER VLLM_BATCH_INVARIANT VLLM_USE_FLASHINFER_SAMPLER HETVLLM_RESOURCE_MONITOR; do
++  case "${!key-}" in
++    ''|0|1) ;;
++    *) fail "$key must be 0 or 1" ;;
++  esac
++done
++
 +export HETVLLM_PP_LINK="${HETVLLM_PP_LINK:-0}"
-+export HETVLLM_RESOURCE_MONITOR="${HETVLLM_RESOURCE_MONITOR:-$VLLM_PP_RECONFIGURE_ENABLED}"
 +export HETVLLM_RESOURCE_MONITOR_INTERVAL="${HETVLLM_RESOURCE_MONITOR_INTERVAL:-2}"
++export VLLM_PP_RECONFIGURE_STACK_SIZE="${VLLM_PP_RECONFIGURE_STACK_SIZE:-2}"
++export VLLM_PP_RECONFIGURE_KV_TRANSPORT="${VLLM_PP_RECONFIGURE_KV_TRANSPORT:-pp}"
 +export VLLM_PP_RECONFIGURE_LOG_DIR="${VLLM_PP_RECONFIGURE_LOG_DIR:-runtime/migrations}"
 +
 +runtime_args=()
-+if [[ "$VLLM_PP_RECONFIGURE_ENABLED" == 1 || "$matched" == 1 ]]; then
-+  runtime_args+=(--enforce-eager)
-+fi
-+if [[ "$VLLM_PP_RECONFIGURE_ONLINE" == 1 || "$matched" == 1 ]]; then
-+  runtime_args+=(--attention-backend TRITON_ATTN)
-+fi
-+
-+exec .venv/bin/vllm serve "$MODEL" \
-+  --host 127.0.0.1 --port "${MOLINK_PORT:-8000}" \
-+  --tensor-parallel-size 1 --pipeline-parallel-size 2 \
-+  --distributed-executor-backend mp --dtype bfloat16 \
-+  --generation-config vllm "${runtime_args[@]}" "$@"
++[[ "$eager" == 0 ]] || runtime_args+=(--enforce-eager)
++[[ -z "$backend" ]] || runtime_args+=(--attention-backend "$backend")
++command=(.venv/bin/vllm serve "$MODEL"
++  --host 127.0.0.1 --port "${MOLINK_PORT:-8000}"
++  --tensor-parallel-size 1 --pipeline-parallel-size 2
++  --distributed-executor-backend mp --dtype bfloat16
++  --generation-config vllm "${runtime_args[@]}")
++printf 'MoLink effective configuration (%s)\n' "${mode:-environment}" >&2
++for key in CUDA_VISIBLE_DEVICES NCCL_BUFFSIZE NCCL_P2P_DISABLE NCCL_SHM_DISABLE \
++  VLLM_MQ_MAX_CHUNK_BYTES_MB VLLM_USE_V2_MODEL_RUNNER VLLM_BATCH_INVARIANT VLLM_USE_FLASHINFER_SAMPLER \
++  VLLM_PP_LAYER_PARTITION VLLM_PP_RECONFIGURE_ENABLED VLLM_PP_RECONFIGURE_ONLINE \
++  VLLM_PP_RECONFIGURE_STACK_SIZE VLLM_PP_RECONFIGURE_KV_TRANSPORT \
++  VLLM_PP_RECONFIGURE_LOG_DIR VLLM_PP_RECONFIGURE_DIAGNOSTICS VLLM_SERVER_DEV_MODE \
++  HETVLLM_RESOURCE_MONITOR HETVLLM_RESOURCE_MONITOR_INTERVAL HETVLLM_RESOURCE_TIMING_STRIDE \
++  HETVLLM_RESOURCE_MONITOR_LOG VLLM_PP_ADAPTIVE_MODE VLLM_PP_ADAPTIVE_PROFILE \
++  VLLM_PP_ADAPTIVE_REPLAY VLLM_PP_ADAPTIVE_CONFIG VLLM_PP_ADAPTIVE_INTERVAL VLLM_PP_ADAPTIVE_WINDOW; do
++  printf '  %s=%q\n' "$key" "${!key:-<default>}" >&2
++done
++printf '  %q' "${command[@]}" >&2
++printf '\n' >&2
++exec "${command[@]}" "$@"
 diff --git a/tests/test_envs.py b/tests/test_envs.py
 index 1ef40cde0cc096264559a992ebcbed28278a89b0..7685a7d66452c76ae6fc76fabd95d7df8ac301e3 100644
 --- a/tests/test_envs.py
@@ -526,10 +1643,54 @@ index 7f256f025e6da1731542c42afd4538ef21c1ae98..1b7fc6bf35ece8cbe5612983d8602ee3
      scheduler.ec_connector = None
      scheduler.structured_output_manager = Mock()
 diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
-index c630abe4f303e9682f8aa406c2f96f4a21641952..90f67a5d686838be6ab5979831598d4bf0eab5dd 100644
+index c630abe4f303e9682f8aa406c2f96f4a21641952..54de8a794a2573e0797274c310fb73bdd0cda060 100644
 --- a/tests/v1/core/test_scheduler.py
 +++ b/tests/v1/core/test_scheduler.py
-@@ -237,12 +237,14 @@ def test_async_scheduling_pp_allows_rescheduling_with_output_placeholders():
+@@ -112,6 +112,43 @@ def test_scheduled_encoder_input_stats_disabled_without_log_stats(
+     assert scheduler_output.scheduled_encoder_input_stats is None
+ 
+ 
++@pytest.mark.parametrize("prefix_caching", [False, True])
++def test_pp_generations_follow_the_migration_transaction(monkeypatch, prefix_caching):
++    monkeypatch.setenv("VLLM_PP_RECONFIGURE_ONLINE", "1")
++    scheduler = create_scheduler(num_blocks=2, enable_prefix_caching=prefix_caching)
++    pool = scheduler.kv_cache_manager.block_pool
++    (block,) = pool.get_new_blocks(1)
++    pool.free_blocks([block])
++    assert scheduler.schedule().pp_block_generations is None
++
++    epoch, snapshot = scheduler.begin_pp_generation_tracking()
++    assert snapshot == [0, 1]
++    assert scheduler.schedule().pp_block_generations is None
++    (block,) = pool.get_new_blocks(1)
++    first = scheduler.schedule()
++    pool.free_blocks([block])
++    pool.get_new_blocks(1)
++    second = scheduler.schedule()
++    assert first.pp_block_generations == (epoch, 1, {block.block_id: 2})
++    assert second.pp_block_generations == (epoch, 2, {block.block_id: 3})
++
++    scheduler.end_pp_generation_tracking()
++    assert scheduler.schedule().pp_block_generations is None
++
++
++def test_pp_dirty_ranges_cover_chunked_prefill_block_boundaries():
++    scheduler = create_scheduler(max_num_seqs=4, max_num_batched_tokens=18)
++    scheduler.begin_pp_generation_tracking()
++    (request,) = create_requests(num_requests=1, num_tokens=35)
++    scheduler.add_request(request)
++    output = scheduler.schedule()
++    first, second = output.scheduled_new_reqs[0].block_ids[0][:2]
++    assert output.pp_kv_dirty_ranges == [
++        (first * 16, (first + 1) * 16),
++        (second * 16, second * 16 + 2),
++    ]
++
++
+ def test_add_requests():
+     scheduler = create_scheduler()
+     requests = create_requests(num_requests=10)
+@@ -237,12 +274,14 @@ def test_async_scheduling_pp_allows_rescheduling_with_output_placeholders():
      assert req.request_id in output.num_scheduled_tokens
  
  
@@ -545,7 +1706,7 @@ index c630abe4f303e9682f8aa406c2f96f4a21641952..90f67a5d686838be6ab5979831598d4b
      scheduler = create_scheduler(use_v2_model_runner=False)
      (req,) = create_requests(num_requests=1, num_tokens=8)
      req.append_output_token_ids([101, 102, 103])
-@@ -265,7 +267,8 @@ def test_cached_request_data_resumed_all_token_ids_mrv1_only():
+@@ -265,7 +304,8 @@ def test_cached_request_data_resumed_all_token_ids_mrv1_only():
      assert not scheduler.use_v2_model_runner
      cached = make_cached()
      assert req.request_id in cached.resumed_req_ids
@@ -555,7 +1716,7 @@ index c630abe4f303e9682f8aa406c2f96f4a21641952..90f67a5d686838be6ab5979831598d4b
  
      # V2 model runner: all_token_ids is skipped entirely.
      scheduler.use_v2_model_runner = True
-@@ -274,6 +277,40 @@ def test_cached_request_data_resumed_all_token_ids_mrv1_only():
+@@ -274,6 +314,40 @@ def test_cached_request_data_resumed_all_token_ids_mrv1_only():
      assert cached.all_token_ids == {}
  
  
@@ -596,7 +1757,7 @@ index c630abe4f303e9682f8aa406c2f96f4a21641952..90f67a5d686838be6ab5979831598d4b
  def test_schedule_partial_requests():
      """Test scheduling behavior with partial requests.
  
-@@ -6276,3 +6313,56 @@ def test_encoder_input_skipped_when_connector_already_has_the_item(ec_role: str)
+@@ -6276,3 +6350,56 @@ def test_encoder_input_skipped_when_connector_already_has_the_item(ec_role: str)
  
      assert output.num_scheduled_tokens[req_id] > 0
      assert not output.scheduled_encoder_inputs.get(req_id)
@@ -1053,6 +2214,196 @@ index 0000000000000000000000000000000000000000..ecbe675e4e9f06bd636aaf584d5dd41f
 +    asyncio.run(scheduler.tick())
 +    assert scheduler.status()["replay_remaining"] == 0
 +    assert scheduler.latest["reason"] == "oracle_replay"
+diff --git a/tests/v1/engine/test_molink_cache.py b/tests/v1/engine/test_molink_cache.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..76b5ea5c3fdba0e2e443186493bc405a7cbf9d71
+--- /dev/null
++++ b/tests/v1/engine/test_molink_cache.py
+@@ -0,0 +1,74 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm.config import CacheConfig
++from vllm.distributed.pp_reconfigure.cache import KVSlabLayout, StackedKVCache
++from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
++from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
++
++
++@pytest.mark.parametrize("heads", [8, 32])
++@pytest.mark.parametrize("stack_size", [1, 2, 4, 8])
++def test_slab_capacity_rounds_to_whole_layer_groups(heads, stack_size):
++    spec = FullAttentionSpec(
++        block_size=16, num_kv_heads=heads, head_size=128, dtype=torch.bfloat16
++    )
++    layout = KVSlabLayout(stack_size * spec.page_size_bytes)
++    slots = layout.slots_per_slab
++    assert slots * layout.stack_bytes == layout.slab_bytes
++    budget = 2 * layout.slab_bytes
++    assert layout.block_capacity(budget - 1, 2) == 0
++    assert layout.block_capacity(budget, 2) == slots
++    assert layout.physical_bytes(slots + 1, 2) == 2 * budget
++
++
++def test_sparse_shrink_preserves_kv_and_reclaims_complete_slabs():
++    spec = FullAttentionSpec(
++        block_size=16, num_kv_heads=32, head_size=128, dtype=torch.bfloat16
++    )
++    names = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
++    cache = StackedKVCache(names, spec, 21, "cpu", stack_factor=2)
++    physical_before = cache.allocated_bytes
++    null_pointer = cache.handles[names[0]][0].item()
++    key_value = cache.key_value(names[0])
++    for index, name in enumerate(names):
++        cache.block(name, 20).fill_(index + 7)
++
++    cache.remove_blocks([1, 5])
++    assert cache.allocated_bytes == physical_before // 2
++    assert cache.handles[names[0]][0].item() == null_pointer
++    assert cache.key_value(names[0]) is key_value
++    for index, name in enumerate(names):
++        assert cache.handles[name][1].item() == 0
++        assert cache.handles[name][20].item() == cache.block(name, 20).data_ptr()
++        assert torch.all(cache.block(name, 20) == index + 7)
++
++    cache.add_blocks([1, 5])
++    assert cache.allocated_bytes == physical_before
++    assert torch.count_nonzero(cache.block(names[0], 1)) == 0
++    cache.retire_layers(names[-2:])
++    assert cache.allocated_bytes == physical_before // 2
++    assert torch.all(cache.block(names[0], 20) == 7)
++
++
++def test_initial_planner_uses_physical_slab_capacity(monkeypatch):
++    monkeypatch.setenv("VLLM_PP_RECONFIGURE_ONLINE", "1")
++    monkeypatch.setenv("VLLM_PP_RECONFIGURE_STACK_SIZE", "2")
++    model = SimpleNamespace(cache_config=CacheConfig())
++    model.cache_config.kv_cache_layout = "LBNHC"
++    spec = FullAttentionSpec(
++        block_size=16, num_kv_heads=32, head_size=128, dtype=torch.bfloat16
++    )
++    names = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
++    groups = [KVCacheGroupSpec(names, spec)]
++    budget = 39 << 20
++    config = get_kv_cache_config_from_groups(model, groups, budget)
++    assert config.num_blocks == 20
++    assert config.kv_cache_tensors[0].size == 20 << 20
++    config = get_kv_cache_config_from_groups(model, groups, budget, num_blocks=17)
++    assert config.num_blocks == 17
+diff --git a/tests/v1/engine/test_molink_communication.py b/tests/v1/engine/test_molink_communication.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..35a37d1a8321b8627861d4b28115f26adfa99472
+--- /dev/null
++++ b/tests/v1/engine/test_molink_communication.py
+@@ -0,0 +1,104 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++import torch
++
++from vllm.distributed.pp_reconfigure.communication import (
++    MigrationChannel,
++    MigrationCommState,
++    serialize_inference_nccl,
++)
++from vllm.distributed.pp_reconfigure.live import LiveLayerMigration
++from vllm.distributed.pp_reconfigure.patching import PatchLifecycle, live_sampling
++from vllm.distributed.pp_reconfigure.worker import LayerMigration
++
++
++def test_inference_nccl_handle_stays_async_outside_migration(monkeypatch):
++    stream = MagicMock()
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: stream)
++    event_factory = MagicMock()
++    monkeypatch.setattr(torch.cuda, "Event", event_factory)
++    work = MagicMock()
++
++    @serialize_inference_nccl
++    def isend_tensor_dict(group):
++        return [work]
++
++    @live_sampling
++    def sample_tokens(worker):
++        return "sample"
++
++    mutex = MagicMock()
++    channel = MigrationChannel.__new__(MigrationChannel)
++    channel.state = MigrationCommState.IDLE
++    channel.mutex = mutex
++    channel.group = SimpleNamespace(
++        device="cuda", pp_reconfigure_mutex=None, pp_reconfigure_pending=None
++    )
++    worker = SimpleNamespace(
++        _pp_reconfigure=SimpleNamespace(channel=channel),
++        model_runner=SimpleNamespace(
++            pp_handler=SimpleNamespace(broadcast_stream=stream)
++        ),
++    )
++
++    assert isend_tensor_dict(channel.group) == [work]
++    assert sample_tokens(worker) == "sample"
++    mutex.__enter__.assert_not_called()
++    work.wait.assert_not_called()
++    stream.record_event.assert_not_called()
++    event_factory.assert_not_called()
++
++    channel.enter()
++    assert channel.state is MigrationCommState.ENTERING_MIGRATION
++    channel.start()
++    assert channel.state is MigrationCommState.MIGRATING
++    isend_tensor_dict(channel.group)
++    sample_tokens(worker)
++    assert mutex.__enter__.call_count == 2
++    work.wait.assert_called_once()
++    event_factory.assert_called_once()
++    event_factory.return_value.synchronize.assert_called_once()
++
++    channel.begin_exit()
++    assert channel.state is MigrationCommState.EXITING_MIGRATION
++    channel.finish_exit()
++    assert channel.state is MigrationCommState.IDLE
++    assert channel.group.pp_reconfigure_pending is None
++    isend_tensor_dict(channel.group)
++    sample_tokens(worker)
++    assert mutex.__enter__.call_count == 2
++    assert stream.record_event.call_count == 2
++
++
++def test_generation_delta_rejects_stale_patches_and_out_of_order_updates():
++    lifecycle = PatchLifecycle([0, 1, 1], 7)
++    assert lifecycle.observe(7, 1, {1: 2}) == [1]
++    assert lifecycle.accept(1, [(1, 1), (2, 1)]) == {2}
++    with pytest.raises(ValueError, match="out-of-order"):
++        lifecycle.observe(6, 2, {1: 3})
++    with pytest.raises(ValueError, match="out-of-order"):
++        lifecycle.observe(7, 3, {1: 3})
++    # A patch can arrive ahead of the destination's scheduler output.
++    assert lifecycle.accept(2, [(1, 3)]) == {1}
++    assert lifecycle.observe(7, 2, {1: 3}) == []
++    assert lifecycle.accept(3, [(1, 2)]) == set()
++
++
++def test_rollback_clears_entering_communication_state(monkeypatch):
++    monkeypatch.setattr(LayerMigration, "rollback", lambda self: {"rolled_back": True})
++    migration = LiveLayerMigration.__new__(LiveLayerMigration)
++    migration.active = migration.preparing = False
++    migration.channel = MigrationChannel.__new__(MigrationChannel)
++    migration.channel.group = SimpleNamespace(
++        pp_reconfigure_mutex=None, pp_reconfigure_pending=None
++    )
++    migration.channel.state = MigrationCommState.IDLE
++    migration.channel.enter()
++    assert migration.rollback()["rolled_back"]
++    assert migration.channel.state is MigrationCommState.IDLE
++    assert migration.channel.group.pp_reconfigure_mutex is None
 diff --git a/tests/v1/executor/test_multiproc_executor.py b/tests/v1/executor/test_multiproc_executor.py
 index 4ebaba5f1177f4f82c8bca8c613e68a294c0c93c..5e89f6909eea0c4a2cd0f2d4321fc03967e2ee30 100644
 --- a/tests/v1/executor/test_multiproc_executor.py
@@ -2319,10 +3670,10 @@ index 0000000000000000000000000000000000000000..8ecd90765d6cb18996efacc0ed115618
 +"""Online PP placement, independent of the PipeLive migration implementation."""
 diff --git a/vllm/distributed/pp_reconfigure/adaptive/model.py b/vllm/distributed/pp_reconfigure/adaptive/model.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..f38bcf841168959f98f0ff60f3c40d31f8e79a09
+index 0000000000000000000000000000000000000000..8625105caa9897b62e48e117d324f53e58c8e6c8
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/adaptive/model.py
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,560 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import hashlib
@@ -2332,6 +3683,8 @@ index 0000000000000000000000000000000000000000..f38bcf841168959f98f0ff60f3c40d31
 +from dataclasses import asdict, dataclass, field
 +from functools import cached_property, lru_cache, partial
 +from pathlib import Path
++
++from vllm.distributed.pp_reconfigure.cache import KVSlabLayout
 +
 +PROFILE_SCHEMA = 2
 +
@@ -2752,6 +4105,23 @@ index 0000000000000000000000000000000000000000..f38bcf841168959f98f0ff60f3c40d31
 +    memory_utilization: float = 0
 +    memory_clock_mhz: float = 0
 +    max_memory_clock_mhz: float = 0
++    kv_stack_size: int | None = None
++
++    @cached_property
++    def kv_slab_layout(self):
++        if self.kv_stack_size is not None:
++            return KVSlabLayout(self.kv_stack_size * int(self.transfer_bytes_per_block))
++        return None
++
++    def kv_bytes(self, layers, blocks):
++        if layout := self.kv_slab_layout:
++            return layout.physical_bytes(blocks, layers // self.kv_stack_size)
++        return layers * blocks * self.kv_bytes_per_layer_block
++
++    def kv_block_capacity(self, layers, budget):
++        if layout := self.kv_slab_layout:
++            return layout.block_capacity(budget, layers // self.kv_stack_size)
++        return max(0, math.floor(budget / (layers * self.kv_bytes_per_layer_block)))
 +
 +    def capacity_factor(self, phase):
 +        if phase == "decode" and self.memory_bandwidth:
@@ -2866,10 +4236,10 @@ index 0000000000000000000000000000000000000000..f38bcf841168959f98f0ff60f3c40d31
 +        )
 diff --git a/vllm/distributed/pp_reconfigure/adaptive/optimizer.py b/vllm/distributed/pp_reconfigure/adaptive/optimizer.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..0c55b7f308b312de0f1f1d2f8140e65bbcd2754a
+index 0000000000000000000000000000000000000000..00e80d30646d9482160d60fb7349b693d93652b5
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/adaptive/optimizer.py
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,488 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import math
@@ -3105,29 +4475,31 @@ index 0000000000000000000000000000000000000000..0c55b7f308b312de0f1f1d2f8140e65b
 +            non_kv = node.non_kv_bytes + delta * node.weight_bytes_per_layer
 +            limit = node.memory_budget - cfg.memory_reserve
 +            weight_feasible &= node.non_kv_bytes + incoming <= limit
-+            final_block = layers * node.kv_bytes_per_layer_block
-+            union_block = max(layers, node.layers) * node.kv_bytes_per_layer_block
-+            capacity = max(0, math.floor((limit - non_kv) / final_block))
++            union_layers = max(layers, node.layers)
++            final_budget = limit - non_kv
++            peak_budget = limit - node.non_kv_bytes - incoming
 +            if node.kv_budget_bytes is not None:
-+                capacity = min(capacity, node.kv_budget_bytes // final_block)
++                final_budget = min(final_budget, node.kv_budget_bytes)
++                peak_budget = min(peak_budget, node.kv_budget_bytes)
++            capacity = node.kv_block_capacity(layers, final_budget)
++            intermediate_capacity = node.kv_block_capacity(union_layers, peak_budget)
 +            if node.block_cap is not None:
 +                capacity = min(capacity, node.block_cap)
++                intermediate_capacity = min(intermediate_capacity, node.block_cap)
 +            if not moving:
 +                capacity = node.num_blocks
-+            capacities.append(int(capacity))
-+            intermediate_caps.append(
-+                max(0, math.floor((limit - node.non_kv_bytes - incoming) / union_block))
-+            )
-+            peak_components.append((node.non_kv_bytes + incoming, union_block))
++            capacities.append(capacity)
++            intermediate_caps.append(intermediate_capacity)
++            peak_components.append((node.non_kv_bytes + incoming, union_layers))
 +        capacity = min(capacities)
 +        intermediate = min(intermediate_caps)
 +        current_capacity = min(node.num_blocks for node in state.nodes)
 +        migration_blocks = max(2, min(current_capacity, capacity, intermediate))
 +        peaks = [
 +            fixed
-+            + per_block * (migration_blocks if moving else node.num_blocks)
++            + node.kv_bytes(layers, migration_blocks if moving else node.num_blocks)
 +            + (cfg.memory_reserve if moving else 0)
-+            for node, (fixed, per_block) in zip(state.nodes, peak_components)
++            for node, (fixed, layers) in zip(state.nodes, peak_components)
 +        ]
 +        projected = max(
 +            required,
@@ -3358,10 +4730,10 @@ index 0000000000000000000000000000000000000000..0c55b7f308b312de0f1f1d2f8140e65b
 +        return result
 diff --git a/vllm/distributed/pp_reconfigure/adaptive/runtime.py b/vllm/distributed/pp_reconfigure/adaptive/runtime.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..40e4c31451a2f83cc4c891e7e2946e93937e314d
+index 0000000000000000000000000000000000000000..0429c6df5a17477a49d4c830b0b1b52916e53552
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/adaptive/runtime.py
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,697 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +import asyncio
@@ -3371,6 +4743,7 @@ index 0000000000000000000000000000000000000000..40e4c31451a2f83cc4c891e7e2946e93
 +from collections import defaultdict, deque
 +from dataclasses import asdict
 +
++import vllm.envs as envs
 +from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 +from vllm.distributed.pp_reconfigure.monitor import write_event
 +
@@ -3597,6 +4970,9 @@ index 0000000000000000000000000000000000000000..40e4c31451a2f83cc4c891e7e2946e93
 +                    kv_payload_bytes_per_layer_block=w[
 +                        "kv_payload_bytes_per_layer_block"
 +                    ],
++                    kv_stack_size=w["stack_size"]
++                    if w.get("allocated_slab_bytes")
++                    else None,
 +                    kv_budget_bytes=w.get("kv_budget_bytes"),
 +                    sm_count=w.get("multiprocessors", 0),
 +                    sm_clock_mhz=w.get("sm_clock_mhz", 0),
@@ -3990,9 +5366,12 @@ index 0000000000000000000000000000000000000000..40e4c31451a2f83cc4c891e7e2946e93
 +                write_event, self.log_dir, "decision", **self.latest
 +            )
 +            return
++        started = time.perf_counter() if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS else None
 +        decision = await asyncio.to_thread(
 +            self.optimizer.decide, state, self.model, time.time()
 +        )
++        if started is not None:
++            decision["decision_latency_ms"] = (time.perf_counter() - started) * 1000
 +        target = decision["target"]
 +        if target == state.boundary:
 +            self.pending_target, self.confirmations = None, 0
@@ -4219,28 +5598,58 @@ index 0000000000000000000000000000000000000000..fa0ac2b5fa23adc092ee560b16baf9ab
 +        return not self.status()["enabled"] or request.request_id in self.admitted
 diff --git a/vllm/distributed/pp_reconfigure/cache.py b/vllm/distributed/pp_reconfigure/cache.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..0b842acb9f8cbd40ecaa4f2ac3c602e9271ca45e
+index 0000000000000000000000000000000000000000..e3dd491d508255af3fd2f85f5fc087c4cb64550f
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/cache.py
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,235 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-+"""Address-based KV storage: independently allocated, layer-stacked KV blocks."""
++"""Address-based KV storage in independently reclaimable layer-group slabs."""
 +
 +import math
++from dataclasses import dataclass
 +
 +import torch
 +
 +import vllm.envs as envs
++from vllm.logger import init_logger
++from vllm.utils.math_utils import cdiv
 +from vllm.v1.kv_cache_interface import FullAttentionSpec
++
++logger = init_logger(__name__)
++
++
++@dataclass(frozen=True)
++class KVSlabLayout:
++    stack_bytes: int
++
++    @property
++    def slab_bytes(self):
++        # Requests below 10 MiB share split 20 MiB CUDA allocator segments.
++        return max(10 << 20, cdiv(self.stack_bytes, 2 << 20) * (2 << 20))
++
++    @property
++    def slots_per_slab(self):
++        return self.slab_bytes // self.stack_bytes
++
++    def physical_bytes(self, blocks, groups):
++        return cdiv(blocks, self.slots_per_slab) * groups * self.slab_bytes
++
++    def block_capacity(self, budget, groups):
++        return max(0, budget // (groups * self.slab_bytes)) * self.slots_per_slab
++
++
++def allocator_reusable_bytes(stats):
++    return max(
++        0,
++        stats["reserved_bytes.all.current"]
++        - stats["active_bytes.all.current"]
++        - stats["inactive_split_bytes.all.current"],
++    )
 +
 +
 +class StackedKVCache:
-+    """Stable logical IDs address independently releasable physical stacks.
-+
-+    Each allocation holds k layers at the same logical block index. Pointer
-+    tensors are the runner's cache handles, never dense views of the KV data.
-+    """
++    """Each slab packs multiple blocks for one layer group."""
 +
 +    def __init__(self, names, spec, num_blocks, device, stack_factor=2):
 +        if type(spec) is not FullAttentionSpec or spec.kv_quant_mode != 0:
@@ -4259,17 +5668,19 @@ index 0000000000000000000000000000000000000000..0b842acb9f8cbd40ecaa4f2ac3c602e9
 +            )
 +        self.names = names
 +        self.locations = {name: index for index, name in enumerate(names)}
-+        self.group_ids = set(range(len(names) // stack_factor))
 +        self.spec = spec
-+        self.device = device
++        self.device = torch.device(device)
 +        self.stack_factor = stack_factor
 +        self.shape = (spec.num_kv_heads, spec.block_size, 2 * spec.head_size)
-+        self.page_elements = math.prod(self.shape)
-+        self.allocation_bytes = math.ceil(
-+            stack_factor * spec.page_size_bytes / (2 << 20)
-+        ) * (2 << 20)
-+        self.stacks: dict[int, dict[int, torch.Tensor]] = {}
++        self.page_bytes = math.prod(self.shape) * spec.dtype.itemsize
++        self.layout = KVSlabLayout(stack_factor * spec.page_size_bytes)
++        self.slabs: dict[int, list[torch.Tensor]] = {
++            group: [] for group in range(len(names) // stack_factor)
++        }
++        self.block_slots: dict[int, int] = {}
++        self._blocks: list[int] = []
 +        self.handles = {}
++        self.key_value_views: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 +        for name in names:
 +            handle = torch.zeros(num_blocks, dtype=torch.int64, device=device)
 +            handle._pp_reconfigure = (self, name)
@@ -4278,56 +5689,115 @@ index 0000000000000000000000000000000000000000..0b842acb9f8cbd40ecaa4f2ac3c602e9
 +
 +    def add_blocks(self, block_ids):
 +        block_ids = list(block_ids)
-+        if any(block_id in self.stacks for block_id in block_ids):
++        if len(set(block_ids)) != len(block_ids) or any(
++            block_id in self.block_slots for block_id in block_ids
++        ):
 +            raise ValueError("KV block already allocated")
-+        allocated = {}
-+        for block_id in block_ids:
-+            stacks = {
-+                group_id: torch.zeros(
-+                    self.allocation_bytes, dtype=torch.uint8, device=self.device
++        slots_per_slab = self.layout.slots_per_slab
++        start = len(self._blocks)
++        end = start + len(block_ids)
++        needed = cdiv(end, slots_per_slab) - cdiv(start, slots_per_slab)
++        new_slabs = {
++            group: [
++                torch.zeros(
++                    self.layout.slab_bytes, dtype=torch.uint8, device=self.device
 +                )
-+                for group_id in self.group_ids
-+            }
-+            allocated[block_id] = stacks
-+        self.stacks.update(allocated)
++                for _ in range(needed)
++            ]
++            for group in self.slabs
++        }
++        slab, offset = divmod(start, slots_per_slab)
++        for group, slabs in self.slabs.items():
++            if offset and block_ids:
++                first = offset * self.layout.stack_bytes
++                last = min(slots_per_slab, offset + len(block_ids))
++                slabs[slab][first : last * self.layout.stack_bytes].zero_()
++            slabs.extend(new_slabs[group])
++        self._blocks.extend(block_ids)
++        self.block_slots.update(zip(block_ids, range(start, end)))
 +        self._refresh_addresses()
 +
 +    def remove_blocks(self, block_ids):
-+        block_ids = list(block_ids)
-+        if 0 in block_ids or not set(block_ids) <= self.stacks.keys():
++        block_ids = set(block_ids)
++        if 0 in block_ids or not block_ids <= self.block_slots.keys():
 +            raise ValueError("cannot release null or absent KV blocks")
-+        # Caller has quiesced readers and excluded these IDs from scheduler use.
++        # Fill holes from the tail while the caller holds all KV readers quiescent.
++        keep = len(self._blocks) - len(block_ids)
++        tail = (block for block in self._blocks[keep:] if block not in block_ids)
++        copied = False
 +        for block_id in block_ids:
-+            del self.stacks[block_id]
++            slot = self.block_slots.pop(block_id)
++            if slot < keep:
++                moved = next(tail)
++                for slabs in self.slabs.values():
++                    self._stack(slabs, slot).copy_(
++                        self._stack(slabs, self.block_slots[moved])
++                    )
++                self.block_slots[moved] = slot
++                self._blocks[slot] = moved
++                if moved == 0:
++                    self.key_value_views.clear()
++                copied = True
++        # Slabs may have been allocated on a different stream during migration.
++        if copied and self.device.type == "cuda":
++            torch.cuda.current_stream(self.device).synchronize()
++        del self._blocks[keep:]
++        for slabs in self.slabs.values():
++            del slabs[cdiv(keep, self.layout.slots_per_slab) :]
 +        self._refresh_addresses()
 +
++    def _stack(self, slabs, slot):
++        slab, offset = divmod(slot, self.layout.slots_per_slab)
++        start = offset * self.layout.stack_bytes
++        return slabs[slab][start : start + self.layout.stack_bytes]
++
 +    def block(self, name, block_id):
-+        index = self.locations[name]
-+        raw = self.stacks[block_id][index // self.stack_factor]
-+        offset = index % self.stack_factor * self.page_elements
-+        return raw.view(self.spec.dtype)[offset : offset + self.page_elements].view(
-+            self.shape
++        group, layer = divmod(self.locations[name], self.stack_factor)
++        stack = self._stack(self.slabs[group], self.block_slots[block_id])
++        start = layer * self.spec.page_size_bytes
++        return (
++            stack[start : start + self.page_bytes]
++            .view(self.spec.dtype)
++            .view(self.shape)
 +        )
 +
 +    def _refresh_addresses(self):
-+        capacity = max(self.stacks, default=0) + 1
++        capacity = max(self.block_slots, default=0) + 1
++        slots = [
++            divmod(slot, self.layout.slots_per_slab)
++            for slot in range(len(self._blocks))
++        ]
 +        for name in self.names:
 +            handle = self.handles[name]
 +            if handle.numel() < capacity:
 +                handle.resize_(capacity)
 +            addresses = [0] * handle.numel()
-+            for block_id in self.stacks:
-+                addresses[block_id] = self.block(name, block_id).data_ptr()
++            group, layer = divmod(self.locations[name], self.stack_factor)
++            offset = layer * self.spec.page_size_bytes
++            bases = [slab.data_ptr() + offset for slab in self.slabs[group]]
++            for block_id, (slab, slot) in zip(self._blocks, slots):
++                addresses[block_id] = bases[slab] + slot * self.layout.stack_bytes
 +            handle.copy_(torch.tensor(addresses, dtype=torch.int64, device=self.device))
 +
 +    def key_value(self, name):
 +        # Only strides/shape and the base pointers are used in address mode.
-+        view = self.block(name, 0).unsqueeze(0).transpose(1, 2)
-+        return view.split(self.spec.head_size, dim=-1)
++        if name not in self.key_value_views:
++            view = self.block(name, 0).unsqueeze(0).transpose(1, 2)
++            self.key_value_views[name] = view.split(self.spec.head_size, dim=-1)
++        return self.key_value_views[name]
 +
 +    @property
 +    def allocated_bytes(self):
-+        return len(self.stacks) * len(self.group_ids) * self.allocation_bytes
++        return self.layout.physical_bytes(len(self.block_slots), len(self.slabs))
++
++    @property
++    def logical_bytes(self):
++        return (
++            len(self.block_slots)
++            * len(self.slabs)
++            * self.stack_factor
++            * self.page_bytes
++        )
 +
 +    def retire_layers(self, names):
 +        names = set(names) & self.handles.keys()
@@ -4337,13 +5807,12 @@ index 0000000000000000000000000000000000000000..0b842acb9f8cbd40ecaa4f2ac3c602e9
 +            for name in self.names
 +        ):
 +            raise ValueError("cannot release part of a layer stack")
-+        for stacks in self.stacks.values():
-+            for group_id in groups:
-+                del stacks[group_id]
-+        self.group_ids -= groups
++        for group in groups:
++            del self.slabs[group]
 +        self.names = [name for name in self.names if name not in names]
 +        for name in names:
 +            del self.handles[name]
++            self.key_value_views.pop(name, None)
 +
 +
 +def allocate_stacked_cache(config, device, kernel_block_sizes):
@@ -4361,13 +5830,19 @@ index 0000000000000000000000000000000000000000..0b842acb9f8cbd40ecaa4f2ac3c602e9
 +        device,
 +        envs.VLLM_PP_RECONFIGURE_STACK_SIZE,
 +    )
++    logger.info(
++        "MoLink KV slabs: blocks=%d, logical_bytes=%d, physical_bytes=%d",
++        config.num_blocks,
++        pool.logical_bytes,
++        pool.allocated_bytes,
++    )
 +    return pool.handles
 diff --git a/vllm/distributed/pp_reconfigure/communication.py b/vllm/distributed/pp_reconfigure/communication.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a704ad544d4
+index 0000000000000000000000000000000000000000..5f557ce758c96a524d53ac3b340d71608c2a22d4
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/communication.py
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,240 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Online migration: asymmetric TCP entry protocol for overlapping NCCL groups."""
@@ -4378,9 +5853,37 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +import threading
 +import time
 +from collections import defaultdict
++from enum import Enum, auto
 +from typing import Any
 +
 +import torch
++
++import vllm.envs as envs
++
++
++class MigrationCommState(Enum):
++    IDLE = auto()
++    ENTERING_MIGRATION = auto()
++    MIGRATING = auto()
++    EXITING_MIGRATION = auto()
++
++
++def record_pending(group, stream):
++    if group.pp_reconfigure_pending is None:
++        group.pp_reconfigure_pending = torch.cuda.Event()
++        count_migration(group, "migration_events_created")
++    stream.record_event(group.pp_reconfigure_pending)
++
++
++def count_migration(group, counter, count=1):
++    if (counters := getattr(group, "pp_reconfigure_counters", None)) is not None:
++        counters[counter] += count
++
++
++def synchronize_pending(group):
++    if pending := getattr(group, "pp_reconfigure_pending", None):
++        pending.synchronize()
++        count_migration(group, "migration_event_synchronizations")
 +
 +
 +def serialize_inference_nccl(operation):
@@ -4390,8 +5893,8 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +        if mutex is None:
 +            return operation(group, *args, **kwargs)
 +        with mutex:
-+            if pending := getattr(group, "pp_reconfigure_pending", None):
-+                pending.synchronize()
++            count_migration(group, "migration_mutex_acquisitions")
++            synchronize_pending(group)
 +            result = operation(group, *args, **kwargs)
 +            handles = []
 +            if operation.__name__ == "isend_tensor_dict":
@@ -4400,11 +5903,11 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +                handles = result[1]
 +            for handle in handles:
 +                handle.wait()
++            if handles:
++                count_migration(group, "migration_handle_waits", len(handles))
 +            # Reserve GPU entry until completion while allowing the worker to
 +            # enqueue computation. Every inference/migration entry checks it.
-+            group.pp_reconfigure_pending = torch.cuda.current_stream(
-+                group.device
-+            ).record_event()
++            record_pending(group, torch.cuda.current_stream(group.device))
 +            return result
 +
 +    return call
@@ -4419,7 +5922,22 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +        self.group = group
 +        self.device = device
 +        self.mutex = threading.RLock()
-+        group.pp_reconfigure_mutex = self.mutex
++        self.state = MigrationCommState.IDLE
++        group.pp_reconfigure_mutex = None
++        group.pp_reconfigure_pending = None
++        group.pp_reconfigure_counters = (
++            dict.fromkeys(
++                (
++                    "migration_mutex_acquisitions",
++                    "migration_event_synchronizations",
++                    "migration_handle_waits",
++                    "migration_events_created",
++                ),
++                0,
++            )
++            if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS
++            else None
++        )
 +        self.stream = torch.cuda.Stream(device=device, priority=0)
 +        self.comm = PyNcclCommunicator(group.cpu_group, device)
 +        if not self.comm.available or self.comm.disabled:
@@ -4447,6 +5965,25 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +        self.rejections = 0
 +        self.timings_ms = defaultdict(float)
 +
++    def enter(self):
++        if self.state is not MigrationCommState.IDLE:
++            raise RuntimeError(f"cannot enter migration from {self.state.name}")
++        self.state = MigrationCommState.ENTERING_MIGRATION
++
++    def start(self):
++        if self.state is not MigrationCommState.ENTERING_MIGRATION:
++            raise RuntimeError(f"cannot start migration from {self.state.name}")
++        self.group.pp_reconfigure_mutex = self.mutex
++        self.state = MigrationCommState.MIGRATING
++
++    def begin_exit(self):
++        self.state = MigrationCommState.EXITING_MIGRATION
++
++    def finish_exit(self):
++        self.group.pp_reconfigure_pending = None
++        self.group.pp_reconfigure_mutex = None
++        self.state = MigrationCommState.IDLE
++
 +    def close(self):
 +        # The communicator and TCP channel are reused across transactions.
 +        pass
@@ -4466,12 +6003,12 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +        while True:
 +            started = time.perf_counter()
 +            with self.mutex:
++                count_migration(self.group, "migration_mutex_acquisitions")
 +                acquired = time.perf_counter()
 +                self.timings_ms["communication_lock_wait"] += (
 +                    acquired - started
 +                ) * 1000
-+                if pending := getattr(self.group, "pp_reconfigure_pending", None):
-+                    pending.synchronize()
++                synchronize_pending(self.group)
 +                pending_done = time.perf_counter()
 +                self.timings_ms["inference_nccl_wait"] += (
 +                    pending_done - acquired
@@ -4484,6 +6021,7 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +                    with torch.cuda.stream(self.stream):
 +                        begin = torch.cuda.Event(enable_timing=True)
 +                        end = torch.cuda.Event(enable_timing=True)
++                        count_migration(self.group, "migration_events_created", 2)
 +                        begin.record()
 +                        if tensor.numel():
 +                            self.comm.send(
@@ -4491,6 +6029,7 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +                            )
 +                        end.record()
 +                        end.synchronize()
++                        count_migration(self.group, "migration_event_synchronizations")
 +                    nccl_done = time.perf_counter()
 +                    self.timings_ms["nccl_enqueue_and_wait"] += (
 +                        nccl_done - handshake_done
@@ -4524,6 +6063,7 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +            self.send_control({"op": "REJECT"})
 +            return True
 +        try:
++            count_migration(self.group, "migration_mutex_acquisitions")
 +            pending = getattr(self.group, "pp_reconfigure_pending", None)
 +            if pending is not None and not pending.query():
 +                self.send_control({"op": "REJECT"})
@@ -4545,10 +6085,10 @@ index 0000000000000000000000000000000000000000..5287463f6d69e29fced38337002e2a70
 +        return True
 diff --git a/vllm/distributed/pp_reconfigure/control.py b/vllm/distributed/pp_reconfigure/control.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3d0f297d9a6474622c4c9ffd043ccd2999791626
+index 0000000000000000000000000000000000000000..b8a2a1be0f30a8d4212924cd8244df9c29cfc15b
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/control.py
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,502 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -4756,6 +6296,15 @@ index 0000000000000000000000000000000000000000..3d0f297d9a6474622c4c9ffd043ccd29
 +                                "background KV allocation did not complete"
 +                            )
 +                        await asyncio.sleep(0.01)
++                    pause_attempted = True
++                    await phase(
++                        "pause_for_live_enter",
++                        lambda: self.engine.engine_core.pause_scheduler_async(
++                            mode="keep", clear_cache=False
++                        ),
++                    )
++                    paused = True
++                    await phase("enter_live", lambda: rpc("enter_live"))
 +                    parallel_started = time.perf_counter()
 +                    background_setup_ms = (
 +                        parallel_started - transaction_started
@@ -4768,6 +6317,8 @@ index 0000000000000000000000000000000000000000..3d0f297d9a6474622c4c9ffd043ccd29
 +                            else "start_live"
 +                        ),
 +                    )
++                    await phase("resume_live", self.engine.resume_generation)
++                    paused = False
 +                    history_bytes = initiated[0].get("history_bytes")
 +                    deadline = time.monotonic() + 180
 +                    while True:
@@ -4822,6 +6373,8 @@ index 0000000000000000000000000000000000000000..3d0f297d9a6474622c4c9ffd043ccd29
 +                else:
 +                    for action in ("prepare", "connect"):
 +                        await phase(action, lambda action=action: rpc(action))
++                    if online:
++                        await phase("enter_live", lambda: rpc("enter_live"))
 +                    parallel = await phase(
 +                        "load_and_transfer", lambda: rpc("load_and_transfer")
 +                    )
@@ -5053,10 +6606,10 @@ index 0000000000000000000000000000000000000000..d2c8df5ccd935c077dfe2220fb7d835e
 +    pass
 diff --git a/vllm/distributed/pp_reconfigure/live.py b/vllm/distributed/pp_reconfigure/live.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d3be77766
+index 0000000000000000000000000000000000000000..21fe2a7e379645c65518a1d29f3ae66d4f599267
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/live.py
-@@ -0,0 +1,791 @@
+@@ -0,0 +1,839 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Worker primitives for online layer migration and recovery."""
@@ -5065,14 +6618,22 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +import hashlib
 +import threading
 +import time
++from collections import deque
 +
 +import torch
 +
 +import vllm.envs as envs
 +from vllm.config import set_current_vllm_config
 +from vllm.distributed.parallel_state import get_pp_group
-+from vllm.distributed.pp_reconfigure.cache import StackedKVCache
-+from vllm.distributed.pp_reconfigure.communication import MigrationChannel
++from vllm.distributed.pp_reconfigure.cache import (
++    StackedKVCache,
++    allocator_reusable_bytes,
++)
++from vllm.distributed.pp_reconfigure.communication import (
++    MigrationChannel,
++    MigrationCommState,
++    count_migration,
++)
 +from vllm.distributed.pp_reconfigure.errors import ReconfigurationValidationError
 +from vllm.distributed.pp_reconfigure.monitor import write_event
 +from vllm.distributed.pp_reconfigure.patching import (
@@ -5110,9 +6671,7 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        self.retired = None
 +        self.cleanup_thread = None
 +        self.cleanup_error = None
-+        self.anchor = torch.cuda.Event(enable_timing=True)
-+        self.anchor.record()
-+        self.anchor.synchronize()
++        self.compute_event_pool = []
 +
 +    def describe(self, boundary):
 +        self._wait_cleanup()
@@ -5140,50 +6699,57 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +            t.numel() * t.element_size() for t in exemplar.state_dict().values()
 +        )
 +        incoming_weights = len(target - existing) * weight_bytes
++        stats = torch.cuda.memory_stats(self.worker.device)
 +        allocated = sum(pool.allocated_bytes for pool in pools)
-+        non_kv = torch.accelerator.memory_allocated(self.worker.device) - allocated
-+        allocator_free = torch.accelerator.memory_reserved(
-+            self.worker.device
-+        ) - torch.accelerator.memory_allocated(self.worker.device)
++        logical = sum(pool.logical_bytes for pool in pools)
++        non_kv = stats["allocated_bytes.all.current"] - allocated
++        allocator_free = allocator_reusable_bytes(stats)
 +        free, total = torch.accelerator.get_memory_info(self.worker.device)
 +        budget = min(
 +            int(total * self.config.cache_config.gpu_memory_utilization),
 +            non_kv + allocated + free + allocator_free,
 +        )
-+        bytes_per_stack = next(iter(pools)).allocation_bytes
-+        intermediate = len(existing | target) // k * bytes_per_stack
-+        final = len(target) // k * bytes_per_stack
-+        cap = self.config.cache_config.num_gpu_blocks_override
-+        result["max_intermediate_blocks"] = max(
-+            0,
-+            (budget - non_kv - incoming_weights - (2 * MIGRATION_CHUNK_BYTES))
-+            // intermediate,
++        layout = next(iter(pools)).layout
++        intermediate = len(existing | target) // k
++        final = len(target) // k
++        cache_config = self.config.cache_config
++        cap = cache_config.num_gpu_blocks_override
++        peak_budget = budget - non_kv - incoming_weights - 2 * MIGRATION_CHUNK_BYTES
++        final_budget = peak_budget + len(existing - target) * weight_bytes
++        if cache_config.kv_cache_memory_bytes is not None:
++            peak_budget = min(peak_budget, cache_config.kv_cache_memory_bytes)
++            final_budget = min(final_budget, cache_config.kv_cache_memory_bytes)
++        result["max_intermediate_blocks"] = layout.block_capacity(
++            peak_budget, intermediate
 +        )
-+        result["max_final_blocks"] = max(
-+            0,
-+            (
-+                budget
-+                - non_kv
-+                - incoming_weights
-+                + len(existing - target) * weight_bytes
-+                - (2 * MIGRATION_CHUNK_BYTES)
-+            )
-+            // final,
-+        )
++        result["max_final_blocks"] = layout.block_capacity(final_budget, final)
 +        if cap is not None:
 +            result["max_intermediate_blocks"] = min(
 +                result["max_intermediate_blocks"], cap
 +            )
 +            result["max_final_blocks"] = min(result["max_final_blocks"], cap)
++        keep = min(
++            result["num_blocks"],
++            result["max_intermediate_blocks"],
++            result["max_final_blocks"],
++        )
 +        result["capacity_memory"] = {
 +            "budget_bytes": budget,
 +            "non_kv_bytes": non_kv,
-+            "kv_bytes": allocated,
++            "kv_logical_bytes": logical,
++            "kv_physical_bytes": allocated,
++            "allocated_slab_bytes": allocated,
++            "internal_fragmentation_bytes": allocated - logical,
++            "reclaimable_bytes": allocated
++            - layout.physical_bytes(keep, len(existing) // k),
++            "allocator_reserved_bytes": stats["reserved_bytes.all.current"],
 +            "incoming_weights_bytes": incoming_weights,
 +            "device_free_bytes": free,
-+            "allocator_free_bytes": allocator_free,
-+            "intermediate_bytes_per_block": intermediate,
-+            "final_bytes_per_block": final,
++            "allocator_reusable_bytes": allocator_free,
++            "slab_bytes": layout.slab_bytes,
++            "slots_per_slab": layout.slots_per_slab,
++            "intermediate_layer_groups": intermediate,
++            "final_layer_groups": final,
 +        }
 +        return result
 +
@@ -5204,8 +6770,8 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +            )
 +        return self.weight_result
 +
-+    def load_and_transfer(self, log_dir=None, block_ids=None, generations=None):
-+        self.start_live(log_dir, block_ids=block_ids, generations=generations)
++    def load_and_transfer(self, log_dir, *, block_ids, generations, generation_epoch):
++        self.start_live(log_dir, block_ids, generations, generation_epoch)
 +        result = self.sync_live()
 +        return {
 +            "ok": True,
@@ -5255,6 +6821,12 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        description = self.describe(boundary)
 +        if self.prepared is not None:
 +            raise ValueError("a migration is already prepared")
++        if description["num_blocks"] > description["max_intermediate_blocks"]:
++            raise ReconfigurationValidationError(
++                "insufficient physical migration headroom"
++            )
++        if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
++            torch.cuda.reset_peak_memory_stats(self.worker.device)
 +        runner = self.runner
 +        context = runner.compilation_config.static_forward_context
 +        old_context = dict(context)
@@ -5270,16 +6842,12 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        # Reuse the native configuration planner for layer metadata.
 +        from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
 +
-+        override = self.config.cache_config.num_gpu_blocks_override
-+        try:
-+            self.config.cache_config.num_gpu_blocks_override = old_config.num_blocks
-+            new_config = get_kv_cache_config_from_groups(
-+                self.config,
-+                [KVCacheGroupSpec(names, spec)],
-+                old_config.num_blocks * spec.page_size_bytes * len(names),
-+            )
-+        finally:
-+            self.config.cache_config.num_gpu_blocks_override = override
++        new_config = get_kv_cache_config_from_groups(
++            self.config,
++            [KVCacheGroupSpec(names, spec)],
++            0,
++            num_blocks=old_config.num_blocks,
++        )
 +        new_layers = {}
 +        incoming = None
 +        try:
@@ -5294,7 +6862,9 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +                        new_layers[index] = LlamaDecoderLayer(
 +                            vllm_config=self.config, prefix=f"model.layers.{index}"
 +                        )
-+                existing_ids = next(iter(old_kv.values()))._pp_reconfigure[0].stacks
++                existing_ids = (
++                    next(iter(old_kv.values()))._pp_reconfigure[0].block_slots
++                )
 +                incoming = StackedKVCache(
 +                    [f"model.layers.{i}.self_attn.attn" for i in moving],
 +                    spec,
@@ -5332,6 +6902,7 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        self.error = None
 +        self.finish = threading.Event()
 +        self.compute_intervals = []
++        self.pending_compute_intervals = deque()
 +        self.communication_intervals = []
 +        self.patch_intervals = []
 +        self.patch_rounds = 0
@@ -5344,23 +6915,37 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        )
 +        return description
 +
-+    def start_live(self, log_dir, block_ids=None, generations=None, patching=True):
++    def enter_live(self):
++        self.channel.enter()
++        # The engine has drained both workers' queued batches before this RPC.
++        for handle in self.worker._pp_send_work:
++            handle.wait()
++        count_migration(
++            self.channel.group, "migration_handle_waits", len(self.worker._pp_send_work)
++        )
++        self.worker._pp_send_work.clear()
++        # Includes hidden-state NCCL and sampling's sibling NCCL stream.
++        torch.accelerator.synchronize(self.worker.device)
++        return {"drained": True}
++
++    def start_live(
++        self, log_dir, block_ids, generations, generation_epoch, patching=True
++    ):
 +        tx = self._transaction()
 +        pool, _ = next(iter(tx.old_kv.values()))._pp_reconfigure
-+        self.history_block_ids = sorted(pool.stacks if block_ids is None else block_ids)
-+        if not set(self.history_block_ids) <= pool.stacks.keys():
++        self.history_block_ids = sorted(block_ids)
++        if not set(self.history_block_ids) <= pool.block_slots.keys():
 +            raise ValueError("history block manifest references unallocated KV")
-+        self.lifecycle = PatchLifecycle(
-+            generations
-+            if generations is not None
-+            else [0] * (len(self.bitmap.bits) // pool.spec.block_size)
-+        )
++        self.lifecycle = PatchLifecycle(generations, generation_epoch)
 +        self.send_version = 0
 +        self.patching = patching
 +        self.stale_slots = 0
++        self.anchor = torch.cuda.Event(enable_timing=True)
 +        self.anchor.record()
 +        self.anchor.synchronize()
++        count_migration(self.channel.group, "migration_event_synchronizations")
 +        self.last_write = torch.cuda.Event()
++        count_migration(self.channel.group, "migration_events_created", 2)
 +        self.last_write.record()
 +        self.log_dir = log_dir
 +        self.channel.rejections = 0
@@ -5372,6 +6957,7 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +                activities.append(torch.profiler.ProfilerActivity.CPU)
 +            self.gpu_profiler = torch.profiler.profile(activities=activities)
 +            self.gpu_profiler.start()
++        self.channel.start()
 +        self.active = True
 +        self.weights_thread = threading.Thread(
 +            target=self._run, args=(self.load_weights,), daemon=True
@@ -5390,7 +6976,7 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +            "history_bytes": len(self.history_block_ids)
 +            * len(tx.moving)
 +            * pool.spec.page_size_bytes,
-+            "allocated_blocks": len(pool.stacks),
++            "allocated_blocks": len(pool.block_slots),
 +        }
 +
 +    def _run(self, operation):
@@ -5408,26 +6994,40 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +                )
 +
 +    def begin_compute(self):
-+        if self.active:
++        if self.compute_event_pool:
++            self.compute_events = self.compute_event_pool.pop()
++        else:
 +            self.compute_events = (
 +                torch.cuda.Event(enable_timing=True),
 +                torch.cuda.Event(enable_timing=True),
 +            )
-+            self.compute_events[0].record()
++            count_migration(self.channel.group, "migration_events_created", 2)
++        self.compute_events[0].record()
 +
 +    def end_compute(self):
-+        if self.active and self.compute_events is not None:
-+            self.compute_events[1].record()
-+            self.compute_intervals.append(self.compute_events)
-+            self.compute_events = None
++        self.compute_events[1].record()
++        self.pending_compute_intervals.append(self.compute_events)
++        self.compute_events = None
++
++    def collect_compute_intervals(self):
++        while (
++            self.pending_compute_intervals
++            and self.pending_compute_intervals[0][1].query()
++        ):
++            events = self.pending_compute_intervals.popleft()
++            self.compute_intervals.append(
++                tuple(self.anchor.elapsed_time(e) for e in events)
++            )
++            self.compute_event_pool.append(events)
 +
 +    def before_step(self, scheduler_output):
-+        generations = scheduler_output.pp_block_generations
-+        if generations is None:
-+            raise ValueError("missing scheduler block generations during migration")
-+        changed = self.lifecycle.observe(generations)
++        delta = scheduler_output.pp_block_generations
++        if delta is None:
++            return
++        epoch, version, generations = delta
++        changed = self.lifecycle.observe(epoch, version, generations)
 +        tx = self._transaction()
-+        if changed and self.log_dir:
++        if changed and self.log_dir and envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
 +            write_event(
 +                self.log_dir,
 +                "generation",
@@ -5438,8 +7038,8 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        if changed and self.stage == tx.source:
 +            block_size = tx.old_config.kv_cache_groups[0].kv_cache_spec.block_size
 +            # Refresh the whole reused block, including untouched tail slots.
-+            self.bitmap.mark(
-+                [b * block_size + t for b in changed for t in range(block_size)],
++            self.bitmap.mark_ranges(
++                ((b * block_size, (b + 1) * block_size) for b in changed),
 +                advance=False,
 +            )
 +
@@ -5447,38 +7047,23 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        tx = self._transaction()
 +        self.step_count += bool(scheduler_output.total_num_scheduled_tokens)
 +        if self.stage == tx.source and scheduler_output.total_num_scheduled_tokens:
-+            handle = tx.old_kv[f"model.layers.{tx.moving[0]}.self_attn.attn"]
-+            pool, _ = handle._pp_reconfigure
-+            slots = pool.last_slots
-+            slots = slots[slots >= 0].cpu().tolist()
-+            self.bitmap.mark(slots)
-+            copied_slots = [
-+                block.dst_block_id * pool.spec.block_size + token
++            ranges = scheduler_output.pp_kv_dirty_ranges
++            if ranges is None:
++                raise ValueError("missing scheduler KV write ranges during migration")
++            self.bitmap.mark_ranges(ranges)
++            block_size = tx.old_config.kv_cache_groups[0].kv_cache_spec.block_size
++            copied_ranges = [
++                (block.dst_block_id * block_size, (block.dst_block_id + 1) * block_size)
 +                for block in (scheduler_output.kv_cache_block_copies or ())
-+                for token in range(pool.spec.block_size)
 +            ]
-+            self.bitmap.mark(copied_slots, advance=False)
-+            self.last_write = torch.cuda.Event()
++            if copied_ranges:
++                self.bitmap.mark_ranges(copied_ranges, advance=False)
 +            self.last_write.record()
-+            if self.log_dir:
-+                write_event(
-+                    self.log_dir,
-+                    "dirty",
-+                    stage=self.stage,
-+                    slots=len(slots),
-+                    copied_slots=len(copied_slots),
-+                    scheduled=self.bitmap.scheduled,
-+                )
 +
 +    def _send_snapshot(self, slots, watermark, full=False):
 +        tx = self._transaction()
 +        spec = tx.old_config.kv_cache_groups[0].kv_cache_spec
-+        slot_bytes = (
-+            spec.num_kv_heads
-+            * 2
-+            * spec.head_size
-+            * torch.empty((), dtype=spec.dtype).element_size()
-+        )
++        slot_bytes = spec.num_kv_heads * 2 * spec.head_size * spec.dtype.itemsize
 +        names = [f"model.layers.{i}.self_attn.attn" for i in tx.moving]
 +        chunk_slots = max(
 +            1, min(16384, MIGRATION_CHUNK_BYTES // (slot_bytes * len(names)))
@@ -5498,7 +7083,9 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +                payload = torch.stack(
 +                    [copy_slots(tx.old_kv[name], chunk) for name in names]
 +                )
-+                self.gathered = torch.cuda.Event()
++                if self.gathered is None:
++                    self.gathered = torch.cuda.Event()
++                    count_migration(self.channel.group, "migration_events_created")
 +                self.gathered.record()
 +                generations = [
 +                    (block, self.lifecycle.generations[block])
@@ -5642,6 +7229,7 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +    def progress_live(self):
 +        if self.error:
 +            raise RuntimeError(self.error)
++        self.collect_compute_intervals()
 +        tx = self._transaction()
 +        return {
 +            "full_done": self.full_done,
@@ -5676,13 +7264,15 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        return {"kv_digest": digest.hexdigest(), "verified_slots": len(slots)}
 +
 +    def _quiesce_live(self):
++        self.channel.begin_exit()
 +        self.finish.set()
 +        for thread in (self.kv_thread, self.weights_thread):
 +            thread.join(timeout=60)
 +            if thread.is_alive():
 +                raise TimeoutError("Online migration background thread did not quiesce")
-+        self.active = False
 +        torch.accelerator.synchronize(self.worker.device)
++        self.active = False
++        self.channel.finish_exit()
 +        gpu_trace = None
 +        if self.gpu_profiler is not None:
 +            self.gpu_profiler.stop()
@@ -5696,10 +7286,7 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        result = self.progress_live()
 +        result.update(
 +            gpu_trace=gpu_trace,
-+            compute_intervals_ms=[
-+                (self.anchor.elapsed_time(a), self.anchor.elapsed_time(b))
-+                for a, b in self.compute_intervals
-+            ],
++            compute_intervals_ms=self.compute_intervals,
 +            communication_intervals_ms=[
 +                (self.anchor.elapsed_time(a), self.anchor.elapsed_time(b))
 +                for a, b in self.communication_intervals
@@ -5711,6 +7298,13 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +            handshake_rejections=self.channel.rejections,
 +            communication_host_ms=dict(self.channel.timings_ms),
 +        )
++        if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
++            result["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(
++                self.worker.device
++            )
++            result["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(
++                self.worker.device
++            )
 +        return result
 +
 +    def rollback(self):
@@ -5720,6 +7314,8 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +                raise TimeoutError("Online migration preparation did not quiesce")
 +        if self.active:
 +            self._quiesce_live()
++        elif self.channel.state is MigrationCommState.ENTERING_MIGRATION:
++            self.channel.finish_exit()
 +        return super().rollback()
 +
 +    def prepare_resize_live(self, plan):
@@ -5729,8 +7325,8 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +        pools = {cache._pp_reconfigure[0] for cache in self.runner.kv_caches}
 +        for pool in pools:
 +            if (
-+                not set(plan["remove"]) <= pool.stacks.keys()
-+                or set(plan["add"]) & pool.stacks.keys()
++                not set(plan["remove"]) <= pool.block_slots.keys()
++                or set(plan["add"]) & pool.block_slots.keys()
 +            ):
 +                raise ValueError(
 +                    "worker KV allocation disagrees with scheduler resize plan"
@@ -5751,7 +7347,7 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +            plan, pools = self.resize_pending
 +            torch.accelerator.synchronize(self.worker.device)
 +            for pool in pools:
-+                added = set(plan["add"]) & pool.stacks.keys()
++                added = set(plan["add"]) & pool.block_slots.keys()
 +                if added:
 +                    pool.remove_blocks(added)
 +            self.resize_pending = None
@@ -5762,14 +7358,19 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +            raise ValueError("no prepared KV resize")
 +        plan, pools = self.resize_pending
 +        torch.accelerator.synchronize(self.worker.device)
-+        for pool in pools:
-+            if plan["remove"]:
++        before = sum(pool.allocated_bytes for pool in pools)
++        if plan["remove"]:
++            for pool in pools:
 +                pool.remove_blocks(plan["remove"])
++        allocated = sum(pool.allocated_bytes for pool in pools)
++        if allocated < before:
++            torch.accelerator.empty_cache()
 +        self.runner.kv_cache_config.num_blocks = plan["capacity"]
 +        self.resize_pending = None
 +        return {
 +            "num_blocks": plan["capacity"],
-+            "allocated_bytes": sum(pool.allocated_bytes for pool in pools),
++            "allocated_bytes": allocated,
++            "reclaimed_slab_bytes": before - allocated,
 +        }
 +
 +    def finalize(self):
@@ -5850,10 +7451,10 @@ index 0000000000000000000000000000000000000000..2e1fcabfa0668d80dab3c18aefdbda8d
 +            raise ValueError("old resource cleanup has not started")
 diff --git a/vllm/distributed/pp_reconfigure/monitor.py b/vllm/distributed/pp_reconfigure/monitor.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c2ddb2276242cc7d850196c01556b56737c5c318
+index 0000000000000000000000000000000000000000..b2d31dafe846e4c9015b4242fe84b4279ec9ff2f
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/monitor.py
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,304 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -5870,6 +7471,7 @@ index 0000000000000000000000000000000000000000..c2ddb2276242cc7d850196c01556b567
 +
 +import vllm.envs as envs
 +from vllm.distributed.pp_reconfigure.adaptive.model import workload_bucket
++from vllm.distributed.pp_reconfigure.cache import allocator_reusable_bytes
 +
 +
 +def write_event(directory: str, phase: str, **fields) -> None:
@@ -5907,7 +7509,7 @@ index 0000000000000000000000000000000000000000..c2ddb2276242cc7d850196c01556b567
 +            worker["torch_allocated_bytes"],
 +            worker["torch_reserved_bytes"],
 +            capacity,
-+            capacity * used // blocks,
++            worker.get("kv_logical_bytes", capacity) * used // blocks,
 +            worker["total_memory_bytes"],
 +        ),
 +    }
@@ -6003,15 +7605,19 @@ index 0000000000000000000000000000000000000000..c2ddb2276242cc7d850196c01556b567
 +        runner = worker.model_runner
 +        config = runner.kv_cache_config
 +        capacity = sum(t.size for t in config.kv_cache_tensors)
++        logical = capacity
 +        if runner.kv_caches and hasattr(runner.kv_caches[0], "_pp_reconfigure"):
 +            pools = {cache._pp_reconfigure[0] for cache in runner.kv_caches}
 +            capacity = sum(pool.allocated_bytes for pool in pools)
++            logical = sum(pool.logical_bytes for pool in pools)
 +        decoder = getattr(runner.get_model(), "model", None)
 +        properties = torch.cuda.get_device_properties(worker.device)
 +        total = properties.total_memory
 +        device_free, _ = torch.accelerator.get_memory_info(worker.device)
-+        allocated = torch.accelerator.memory_allocated(worker.device)
-+        reserved = torch.accelerator.memory_reserved(worker.device)
++        stats = torch.cuda.memory_stats(worker.device)
++        allocated = stats["allocated_bytes.all.current"]
++        reserved = stats["reserved_bytes.all.current"]
++        reusable = allocator_reusable_bytes(stats)
 +        if self.static is None:
 +            spec = config.kv_cache_groups[0].kv_cache_spec
 +            cache_config = worker.vllm_config.cache_config
@@ -6076,7 +7682,7 @@ index 0000000000000000000000000000000000000000..c2ddb2276242cc7d850196c01556b567
 +            "workload_samples": samples,
 +            "memory_budget_bytes": min(
 +                int(total * worker.vllm_config.cache_config.gpu_memory_utilization),
-+                device_free + reserved,
++                device_free + allocated + reusable,
 +            ),
 +            **self.static,
 +            "num_blocks": config.num_blocks,
@@ -6087,6 +7693,12 @@ index 0000000000000000000000000000000000000000..c2ddb2276242cc7d850196c01556b567
 +            "kv_payload_bytes_per_layer_block": config.kv_cache_groups[
 +                0
 +            ].kv_cache_spec.page_size_bytes,
++            "kv_logical_bytes": logical,
++            "kv_physical_bytes": capacity,
++            "allocated_slab_bytes": capacity if envs.VLLM_PP_RECONFIGURE_ONLINE else 0,
++            "internal_fragmentation_bytes": capacity - logical,
++            "allocator_reusable_bytes": reusable,
++            "device_free_bytes": device_free,
 +            "layer_range": [
 +                getattr(decoder, "start_layer", None),
 +                getattr(decoder, "end_layer", None),
@@ -6235,10 +7847,10 @@ index 0000000000000000000000000000000000000000..b147d9b47faee3e006b7d4a0da8b358d
 +dist.destroy_process_group()
 diff --git a/vllm/distributed/pp_reconfigure/patching.py b/vllm/distributed/pp_reconfigure/patching.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7c5e386897538b80c894bb08372e86286b117478
+index 0000000000000000000000000000000000000000..960550bbe07402a492dbec8efeb2f9295d281dda
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/patching.py
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,165 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Online migration: dirty-slot draining and immutable bounded KV patches."""
@@ -6249,6 +7861,11 @@ index 0000000000000000000000000000000000000000..7c5e386897538b80c894bb08372e8628
 +import numpy as np
 +import torch
 +
++from vllm.distributed.pp_reconfigure.communication import (
++    count_migration,
++    record_pending,
++    synchronize_pending,
++)
 +from vllm.triton_utils import tl, triton
 +
 +
@@ -6273,15 +7890,15 @@ index 0000000000000000000000000000000000000000..7c5e386897538b80c894bb08372e8628
 +    @functools.wraps(operation)
 +    def call(worker, *args, **kwargs):
 +        live = getattr(worker, "_pp_reconfigure", None)
-+        if live is None:
++        if live is None or live.channel.group.pp_reconfigure_mutex is None:
 +            return operation(worker, *args, **kwargs)
 +        with live.channel.mutex:
 +            group = live.channel.group
-+            if pending := getattr(group, "pp_reconfigure_pending", None):
-+                pending.synchronize()
++            count_migration(group, "migration_mutex_acquisitions")
++            synchronize_pending(group)
 +            result = operation(worker, *args, **kwargs)
 +            if handler := worker.model_runner.pp_handler:
-+                group.pp_reconfigure_pending = handler.broadcast_stream.record_event()
++                record_pending(group, handler.broadcast_stream)
 +            return result
 +
 +    return call
@@ -6293,14 +7910,14 @@ index 0000000000000000000000000000000000000000..7c5e386897538b80c894bb08372e8628
 +        self.lock = threading.Lock()
 +        self.scheduled = 0
 +
-+    def mark(self, slots, advance=True):
-+        slots = np.asarray(slots, dtype=np.int64)
-+        if slots.size and (slots.min() < 0 or slots.max() >= len(self.bits)):
-+            raise ValueError("dirty slot outside the KV allocation")
++    def mark_ranges(self, ranges, advance=True):
 +        with self.lock:
-+            self.bits[slots] = True
-+            if advance:
-+                self.scheduled += len(slots)
++            for first, end in ranges:
++                if not 0 <= first < end <= len(self.bits):
++                    raise ValueError("dirty slot outside the KV allocation")
++                self.bits[first:end] = True
++                if advance:
++                    self.scheduled += end - first
 +
 +    def drain(self):
 +        with self.lock:
@@ -6312,28 +7929,25 @@ index 0000000000000000000000000000000000000000..7c5e386897538b80c894bb08372e8628
 +class PatchLifecycle:
 +    """Monotone allocation generations and FIFO patch versions per transaction."""
 +
-+    def __init__(self, generations):
++    def __init__(self, generations, generation_epoch):
 +        self.generations = list(generations)
++        self.generation_epoch = generation_epoch
++        self.generation_version = 0
 +        self.version = 0
 +        self.lock = threading.RLock()
 +
-+    def observe(self, generations):
-+        if len(generations) != len(self.generations):
-+            raise ValueError("KV capacity changed during migration")
-+        # Monotone generations let unchanged Decode bypass an in-flight apply.
-+        if all(
-+            generation <= current
-+            for generation, current in zip(generations, self.generations)
-+        ):
-+            return []
++    def observe(self, epoch, version, generations):
++        if epoch != self.generation_epoch or version != self.generation_version + 1:
++            raise ValueError("out-of-order KV allocation generation delta")
++        if any(not 0 <= block < len(self.generations) for block in generations):
++            raise ValueError("generation delta references an unallocated block")
 +        with self.lock:
-+            changed = [
-+                block
-+                for block, generation in enumerate(generations)
-+                if generation > self.generations[block]
-+            ]
-+            for block in changed:
-+                self.generations[block] = generations[block]
++            changed = []
++            for block, generation in generations.items():
++                if generation > self.generations[block]:
++                    self.generations[block] = generation
++                    changed.append(block)
++            self.generation_version = version
 +            return changed
 +
 +    def accept(self, version, generations):
@@ -6952,10 +8566,10 @@ index 0000000000000000000000000000000000000000..719b46a389fb4e436fb7dedcd88af7b6
 +    pool.num_gpu_blocks = plan["capacity"]
 diff --git a/vllm/distributed/pp_reconfigure/resource_monitor.py b/vllm/distributed/pp_reconfigure/resource_monitor.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..80a04548832e78c15f72f7f98dd15a1e45d4ba1a
+index 0000000000000000000000000000000000000000..1fb998f673fe67b5f414d1dcfdb147578931b824
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/resource_monitor.py
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,68 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Low-frequency worker-local resource sampling for the PP executor."""
@@ -6975,6 +8589,7 @@ index 0000000000000000000000000000000000000000..80a04548832e78c15f72f7f98dd15a1e
 +        self.interval = interval
 +        self.log_dir = log_dir
 +        self.path = Path(directory, f"{stage}.json")
++        self.samples = 0
 +        self.stop_event = threading.Event()
 +        self.thread = threading.Thread(
 +            target=self._run, name=f"MoLinkResourceMonitor-{stage}", daemon=True
@@ -6988,6 +8603,7 @@ index 0000000000000000000000000000000000000000..80a04548832e78c15f72f7f98dd15a1e
 +            started = time.monotonic()
 +            try:
 +                report = self.sample()
++                self.samples += 1
 +            except Exception as exc:
 +                report = {
 +                    "stage": self.stage,
@@ -7334,10 +8950,10 @@ index 0000000000000000000000000000000000000000..a8b63bcef726ec4d22e5c74c940e7de3
 +    }
 diff --git a/vllm/distributed/pp_reconfigure/worker.py b/vllm/distributed/pp_reconfigure/worker.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..6193d71cd43aa141e65e8440eb5923484aeb85a4
+index 0000000000000000000000000000000000000000..d8625cb6465b250222d4d37346b152981be38695
 --- /dev/null
 +++ b/vllm/distributed/pp_reconfigure/worker.py
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,477 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -7783,6 +9399,7 @@ index 0000000000000000000000000000000000000000..6193d71cd43aa141e65e8440eb592348
 +                result = migration.load_and_transfer(log_dir)
 +        elif action in (
 +            "connect",
++            "enter_live",
 +            "commit",
 +            "rollback",
 +            "finalize",
@@ -7814,6 +9431,36 @@ index 0000000000000000000000000000000000000000..6193d71cd43aa141e65e8440eb592348
 +    if log_dir:
 +        write_event(log_dir, action, **result)
 +    return result
+diff --git a/vllm/entrypoints/launchers/api_server/routers.py b/vllm/entrypoints/launchers/api_server/routers.py
+index 39d670c019b7291180ec726b738838c2ec09488a..80f3ca47613c859dbcbbc8479eece1e3d556be57 100644
+--- a/vllm/entrypoints/launchers/api_server/routers.py
++++ b/vllm/entrypoints/launchers/api_server/routers.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from argparse import Namespace
+ 
+ from fastapi import FastAPI
+@@ -31,7 +32,17 @@ def register_api_routers(
+ 
+     register_sagemaker_api_router(app, supported_tasks, model_config)
+ 
+-    if envs.VLLM_SERVER_DEV_MODE:
++    molink_mode = os.environ.get("MOLINK_MODE")
++    if molink_mode in ("molink-static", "monitor-only", "observe"):
++        if molink_mode != "molink-static" or envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
++            from vllm.entrypoints.serve.dev.molink.api_router import attach_router
++
++            attach_router(app)
++    elif molink_mode == "native-matched" and envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
++        from vllm.entrypoints.serve.dev.molink.api_router import diagnostics
++
++        app.add_api_route("/molink/diagnostics", diagnostics, methods=["GET"])
++    elif envs.VLLM_SERVER_DEV_MODE:
+         from vllm.entrypoints.serve import register_vllm_dev_api_routers
+ 
+         register_vllm_dev_api_routers(app)
 diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
 index 2fa01478cee60ad7a1d2307b769c136c70fe0f32..a4b80012ece5b8a7d8ca435cde953b7a4e29a90e 100644
 --- a/vllm/entrypoints/openai/completion/serving.py
@@ -7872,10 +9519,10 @@ index 0000000000000000000000000000000000000000..208f01a7cb5ee04c88d276fec2082cd4
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 diff --git a/vllm/entrypoints/serve/dev/molink/api_router.py b/vllm/entrypoints/serve/dev/molink/api_router.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d0942926704f6d7a2f018f17572a9625724e8f1e
+index 0000000000000000000000000000000000000000..c1f07e1690bacaf624907a08b6422e46be358084
 --- /dev/null
 +++ b/vllm/entrypoints/serve/dev/molink/api_router.py
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,320 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -7919,8 +9566,9 @@ index 0000000000000000000000000000000000000000..d0942926704f6d7a2f018f17572a9625
 +
 +
 +def require_mutation():
-+    if os.environ.get("MOLINK_MODE") == "observe":
-+        raise HTTPException(status_code=409, detail="Observe mode is read-only")
++    mode = os.environ.get("MOLINK_MODE")
++    if mode in ("molink-static", "monitor-only", "observe"):
++        raise HTTPException(status_code=409, detail=f"{mode} mode is read-only")
 +
 +
 +@router.get("/monitor")
@@ -7967,6 +9615,20 @@ index 0000000000000000000000000000000000000000..d0942926704f6d7a2f018f17572a9625
 +        return await controller(request).resource_state()
 +    except ValueError as exc:
 +        raise HTTPException(status_code=503, detail=str(exc)) from exc
++
++
++@router.get("/diagnostics")
++async def diagnostics(request: Request):
++    if not envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS:
++        raise HTTPException(status_code=404)
++    report = await controller(request).engine.engine_core.call_utility_async(
++        "molink_diagnostics"
++    )
++    adaptive = getattr(request.app.state, "molink_adaptive", None)
++    report["decision_latency_ms"] = (
++        (adaptive.latest or {}).get("decision_latency_ms") if adaptive else None
++    )
++    return report
 +
 +
 +@router.post("/resize_kv")
@@ -8052,6 +9714,11 @@ index 0000000000000000000000000000000000000000..d0942926704f6d7a2f018f17572a9625
 +                if os.environ.get("MOLINK_MODE") == "observe":
 +                    params["migration_enabled"] = False
 +                config = OptimizerConfig(**params)
++                if (
++                    os.environ.get("MOLINK_MODE") == "observe"
++                    and not config.auto_schedule
++                ):
++                    raise ValueError("Observe mode requires auto_schedule=true")
 +                model_config = app.state.vllm_config.model_config
 +                hf_config = model_config.hf_text_config
 +                boundaries = partition_boundaries(
@@ -8177,10 +9844,10 @@ index 0000000000000000000000000000000000000000..d0942926704f6d7a2f018f17572a9625
 +    scheduler = getattr(request.app.state, "molink_adaptive", None)
 +    return scheduler.status() if scheduler else {"running": False}
 diff --git a/vllm/envs.py b/vllm/envs.py
-index 786864b9124d367bec0781662078e2c8087f4d9a..25b14c4fdd27c0a30af1a202cef9b22b71b6fcdb 100755
+index 786864b9124d367bec0781662078e2c8087f4d9a..340ef7a20af1302d0ac85a3c3e90bcb4ae2122f5 100755
 --- a/vllm/envs.py
 +++ b/vllm/envs.py
-@@ -48,6 +48,23 @@ if TYPE_CHECKING:
+@@ -48,6 +48,24 @@ if TYPE_CHECKING:
      VLLM_TRACE_FUNCTION: int = 0
      VLLM_USE_FLASHINFER_SAMPLER: bool = True
      VLLM_PP_LAYER_PARTITION: str | None = None
@@ -8189,6 +9856,7 @@ index 786864b9124d367bec0781662078e2c8087f4d9a..25b14c4fdd27c0a30af1a202cef9b22b
 +    VLLM_PP_RECONFIGURE_STACK_SIZE: int = 2
 +    VLLM_PP_RECONFIGURE_WEIGHT_CACHE_BYTES: int = 0
 +    VLLM_PP_RECONFIGURE_PROFILE: bool = False
++    VLLM_PP_RECONFIGURE_DIAGNOSTICS: bool = False
 +    VLLM_PP_RECONFIGURE_PROFILE_CPU: bool = False
 +    VLLM_PP_RECONFIGURE_DEFER_CLEANUP: bool = True
 +    VLLM_PP_RECONFIGURE_KV_TRANSPORT: str = "nixl"
@@ -8204,7 +9872,7 @@ index 786864b9124d367bec0781662078e2c8087f4d9a..25b14c4fdd27c0a30af1a202cef9b22b
      VLLM_CPU_KVCACHE_SPACE: int | None = 0
      VLLM_CPU_OMP_THREADS_BIND: str = "auto"
      VLLM_CPU_NUM_OF_RESERVED_CPU: int | None = None
-@@ -860,6 +877,47 @@ environment_variables: dict[str, Callable[[], Any]] = {
+@@ -860,6 +878,51 @@ environment_variables: dict[str, Callable[[], Any]] = {
      ),
      # Pipeline stage partition strategy
      "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
@@ -8220,6 +9888,10 @@ index 786864b9124d367bec0781662078e2c8087f4d9a..25b14c4fdd27c0a30af1a202cef9b22b
 +        os.getenv("VLLM_PP_RECONFIGURE_WEIGHT_CACHE_BYTES", "0")
 +    ),
 +    "VLLM_PP_RECONFIGURE_PROFILE": lambda: os.getenv("VLLM_PP_RECONFIGURE_PROFILE", "0")
++    == "1",
++    "VLLM_PP_RECONFIGURE_DIAGNOSTICS": lambda: os.getenv(
++        "VLLM_PP_RECONFIGURE_DIAGNOSTICS", "0"
++    )
 +    == "1",
 +    "VLLM_PP_RECONFIGURE_PROFILE_CPU": lambda: os.getenv(
 +        "VLLM_PP_RECONFIGURE_PROFILE_CPU", "0"
@@ -8252,10 +9924,11 @@ index 786864b9124d367bec0781662078e2c8087f4d9a..25b14c4fdd27c0a30af1a202cef9b22b
      # (CPU backend only) CPU key-value cache space.
      # default is None and will be set as 4 GB
      "VLLM_CPU_KVCACHE_SPACE": lambda: (
-@@ -2273,6 +2331,14 @@ def compile_factors() -> dict[str, object]:
+@@ -2273,6 +2336,15 @@ def compile_factors() -> dict[str, object]:
          "VLLM_CONFIG_ROOT",
          "LD_LIBRARY_PATH",
          "VLLM_SERVER_DEV_MODE",
++        "VLLM_PP_RECONFIGURE_DIAGNOSTICS",
 +        "VLLM_PP_ADAPTIVE_PROFILE",
 +        "VLLM_PP_ADAPTIVE_MODE",
 +        "VLLM_PP_ADAPTIVE_REPLAY",
@@ -8630,7 +10303,7 @@ index 0000000000000000000000000000000000000000..ac24c24c5e892e9d3f40dbce563335e2
 +}
 \ No newline at end of file
 diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
-index 48dd30d6663543bae2b4fe7363c93cbbfc01d962..fd0dba2527ab50e9abcec37858510d8cacaf72fc 100644
+index 48dd30d6663543bae2b4fe7363c93cbbfc01d962..56be42c68320a46c1e1b1706d39439794b844986 100644
 --- a/vllm/v1/attention/backends/triton_attn.py
 +++ b/vllm/v1/attention/backends/triton_attn.py
 @@ -602,7 +602,14 @@ class TritonAttentionImpl(AttentionImpl):
@@ -8666,14 +10339,13 @@ index 48dd30d6663543bae2b4fe7363c93cbbfc01d962..fd0dba2527ab50e9abcec37858510d8c
              mm_prefix_clamp_sliding_window=getattr(
                  layer, "mm_prefix_clamp_sliding_window", False
              ),
-@@ -761,6 +771,23 @@ class TritonAttentionImpl(AttentionImpl):
+@@ -761,6 +771,22 @@ class TritonAttentionImpl(AttentionImpl):
              # For encoder attention,
              # we use direct Q, K, V tensors without caching
              return
 +        address_cache = getattr(kv_cache, "_pp_reconfigure", None)
 +        if address_cache is not None:
 +            pool, name = address_cache
-+            pool.last_slots = slot_mapping
 +            key_cache, value_cache = pool.key_value(name)
 +            triton_reshape_and_cache_flash(
 +                key,
@@ -8789,10 +10461,18 @@ index ce4a85cfefe8a4aa4daede53d3866168ebe2bdd7..bafeaf762f2d2e0ccc9b312c1d0a556f
          stride_k_cache_1=k.stride(1),
          stride_k_cache_2=k.stride(2),
 diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
-index 1fbda7537a68576e2048d78efc3a609f5663d8a6..1f48f06068c1eb49887ac3cd6ad6e7f8d56ade17 100644
+index 1fbda7537a68576e2048d78efc3a609f5663d8a6..1f5d040a2e7c7818646e1807a67f9268e548edb0 100644
 --- a/vllm/v1/core/block_pool.py
 +++ b/vllm/v1/core/block_pool.py
-@@ -666,12 +666,14 @@ class BlockPool:
+@@ -175,6 +175,7 @@ class BlockPool:
+         self.blocks: list[KVCacheBlock] = [
+             KVCacheBlock(idx) for idx in range(num_gpu_blocks)
+         ]
++        self.pp_generation_changes: dict[int, int] | None = None
+         # Free block queue that constructs and manipulates a doubly linked
+         # list of free blocks (including eviction candidates when caching is
+         # enabled).
+@@ -666,14 +667,20 @@ class BlockPool:
                  self._maybe_evict_cached_block(block)
                  assert block.ref_cnt == 0
                  block.ref_cnt += 1
@@ -8806,9 +10486,15 @@ index 1fbda7537a68576e2048d78efc3a609f5663d8a6..1f48f06068c1eb49887ac3cd6ad6e7f8
 +                block.allocation_generation += 1
                  if self.metrics_collector:
                      self.metrics_collector.on_block_allocated(block)
++        if self.pp_generation_changes is not None:
++            self.pp_generation_changes.update(
++                (block.block_id, block.allocation_generation) for block in ret
++            )
          return ret
+ 
+     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
 diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
-index 7572aac8f1392fa3c972f1e74c1563247a26949f..1a085b803e388aaf52a6b261ab70cf628f7dc007 100644
+index 7572aac8f1392fa3c972f1e74c1563247a26949f..11d0a296121b84e837f59dd19958b3145c0e686c 100644
 --- a/vllm/v1/core/kv_cache_utils.py
 +++ b/vllm/v1/core/kv_cache_utils.py
 @@ -181,6 +181,7 @@ class KVCacheBlock:
@@ -8819,37 +10505,239 @@ index 7572aac8f1392fa3c972f1e74c1563247a26949f..1a085b803e388aaf52a6b261ab70cf62
  
      @property
      def block_hash(self) -> BlockHashWithGroupId | None:
-@@ -1367,6 +1368,17 @@ def _get_kv_cache_bytes_per_block(
-         for group in kv_cache_groups
-     )
-     assert bytes_per_block > 0
+@@ -976,11 +977,15 @@ def check_enough_kv_cache_memory(
+         # plans against usable blocks, as in get_kv_cache_configs. Group a copy
+         # of the specs since grouping may unify them in-place.
+         groups = get_kv_cache_groups(vllm_config, dict(kv_cache_spec))
+-        check_memory = (
+-            available_memory - _pool_bytes_per_block(groups)
+-            if groups
+-            else available_memory
+-        )
++        if _stacked_pool_layout(groups) is not None:
++            _check_enough_kv_cache_memory(
++                available_memory,
++                partial(_max_memory_usage_bytes_from_groups, vllm_config, groups),
++                vllm_config.model_config.max_model_len,
++                partial(_estimate_max_model_len_from_groups, vllm_config, groups),
++            )
++            return
++        check_memory = available_memory - (_pool_bytes(groups, 1) if groups else 0)
+         _check_enough_kv_cache_memory(
+             check_memory,
+             lambda: max_memory_usage_bytes(vllm_config, kv_cache_spec.values()),
+@@ -1079,13 +1084,39 @@ def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
+     return num_blocks
+ 
+ 
++def _stacked_pool_layout(kv_cache_groups: list[KVCacheGroupSpec]):
 +    if envs.VLLM_PP_RECONFIGURE_ONLINE and len(kv_cache_groups) == 1:
 +        group = kv_cache_groups[0]
 +        if type(group.kv_cache_spec) is FullAttentionSpec:
++            from vllm.distributed.pp_reconfigure.cache import KVSlabLayout
++
 +            factor = envs.VLLM_PP_RECONFIGURE_STACK_SIZE
 +            if factor < 1 or len(group.layer_names) % factor:
 +                raise ValueError(
 +                    "Online migration layer count must align to stacking factor"
 +                )
-+            # Match the independently allocated stacks, including physical padding.
-+            stack_bytes = cdiv(factor * group.kv_cache_spec.page_size_bytes, 2 << 20)
-+            bytes_per_block = len(group.layer_names) // factor * stack_bytes * (2 << 20)
-     return bytes_per_block
++            return (
++                KVSlabLayout(factor * group.kv_cache_spec.page_size_bytes),
++                len(group.layer_names) // factor,
++            )
++    return None
++
++
++def _pool_bytes(kv_cache_groups: list[KVCacheGroupSpec], blocks: int) -> int:
++    if stacked := _stacked_pool_layout(kv_cache_groups):
++        layout, groups = stacked
++        return layout.physical_bytes(blocks, groups)
++    return _pool_bytes_per_block(kv_cache_groups) * blocks
++
++
++def _pool_capacity(kv_cache_groups: list[KVCacheGroupSpec], budget: int) -> int:
++    if stacked := _stacked_pool_layout(kv_cache_groups):
++        layout, groups = stacked
++        return layout.block_capacity(budget, groups)
++    return budget // _pool_bytes_per_block(kv_cache_groups)
++
++
+ def _pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
+-    """
+-    Bytes consumed by one block in the worker's shared KV cache pool, mirroring
+-    the divisor used by `get_kv_cache_config_from_groups` to convert
+-    `available_memory` into `num_blocks`. Used to compute the effective KV cache
+-    capacity once `num_gpu_blocks_override` is applied.
+-    """
+     return _get_kv_cache_bytes_per_block(kv_cache_groups)
  
  
+@@ -1408,6 +1439,8 @@ def get_kv_cache_config_from_groups(
+     vllm_config: VllmConfig,
+     kv_cache_groups: list[KVCacheGroupSpec],
+     available_memory: int,
++    *,
++    num_blocks: int | None = None,
+ ) -> KVCacheConfig:
+     """
+     Generate the KV cache configuration from the KV cache groups and spec
+@@ -1417,6 +1450,7 @@ def get_kv_cache_config_from_groups(
+         vllm_config: The global VllmConfig
+         kv_cache_groups: The KV cache groups
+         available_memory: Memory available for KV cache in bytes
++        num_blocks: Exact block count when replanning a worker's shared capacity.
+     Returns:
+         The generated KVCacheConfig
+     """
+@@ -1437,8 +1471,10 @@ def get_kv_cache_config_from_groups(
+     bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups)
+     interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
+ 
+-    num_blocks = available_memory // bytes_per_block
+-    num_blocks = may_override_num_blocks(vllm_config, num_blocks)
++    if num_blocks is None:
++        num_blocks = may_override_num_blocks(
++            vllm_config, _pool_capacity(kv_cache_groups, available_memory)
++        )
+     size = bytes_per_block * num_blocks
+ 
+     # Groups alias from byte 0. Spec regions are laid out differently:
+@@ -2038,24 +2074,23 @@ def update_kv_cache_capacity(
+     )
+ 
+ 
+-def _max_memory_usage_bytes_from_groups(
++def _max_blocks_from_groups(
+     vllm_config: VllmConfig,
+     kv_cache_groups: list[KVCacheGroupSpec],
+ ) -> int:
+     """
+-    Calculate maximum memory usage in bytes from KV cache groups.
++    Count blocks needed for a maximum-length request, including the null block.
+ 
+     This correctly accounts for padding in hybrid models. For example, if a
+     model has 8 full attention layers and 9 sliding window layers, they will
+     be padded to 9 full + 9 sliding window for uniform group sizes.
+ 
+     Each group independently claims blocks from the shared pool, so a request consumes
+-    the sum of the per-group block counts, i.e. ``bytes_per_block * total_blocks``.
++    the sum of the per-group block counts.
+     """
+     if not kv_cache_groups:
+         return 0
+ 
+-    bytes_per_block = _pool_bytes_per_block(kv_cache_groups)
+     total_blocks = 0
+     for group in kv_cache_groups:
+         spec = group.kv_cache_spec
+@@ -2067,7 +2102,15 @@ def _max_memory_usage_bytes_from_groups(
+                 spec.page_size_bytes,
+             )
+ 
+-    return bytes_per_block * total_blocks
++    # BlockPool holds back one shared null block.
++    return total_blocks + 1
++
++
++def _max_memory_usage_bytes_from_groups(
++    vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
++) -> int:
++    blocks = _max_blocks_from_groups(vllm_config, kv_cache_groups)
++    return _pool_bytes(kv_cache_groups, blocks) if blocks else 0
+ 
+ 
+ def _estimate_max_model_len_from_groups(
+@@ -2080,12 +2123,13 @@ def _estimate_max_model_len_from_groups(
+     Returns 0 if even 1 token doesn't fit.
+     """
+     original_max = vllm_config.model_config.max_model_len
++    block_cap = vllm_config.cache_config.num_gpu_blocks_override
+ 
+     def fits(model_len: int) -> bool:
+         vllm_config.model_config.max_model_len = model_len
+-        return (
+-            _max_memory_usage_bytes_from_groups(vllm_config, kv_cache_groups)
+-            <= available_memory
++        blocks = _max_blocks_from_groups(vllm_config, kv_cache_groups)
++        return (block_cap is None or blocks <= block_cap) and (
++            not blocks or _pool_bytes(kv_cache_groups, blocks) <= available_memory
+         )
+ 
+     try:
+@@ -2304,28 +2348,21 @@ def get_kv_cache_configs(
+             if not groups:
+                 adjusted_memory.append(avail_mem)
+                 continue
+-            bytes_per_block = _pool_bytes_per_block(groups)
+             logger.info(
+                 "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
+-                avail_mem // bytes_per_block,
++                _pool_capacity(groups, avail_mem),
+                 override,
+             )
+-            adjusted_memory.append(override * bytes_per_block)
++            adjusted_memory.append(_pool_bytes(groups, override))
+         available_memory = adjusted_memory
+ 
+-    # Reserve the null block BlockPool permanently holds back, so auto-fit and
+-    # the capacity check both plan against usable blocks. Allocation below
+-    # still uses the full memory.
+-    check_memory = [
+-        avail_mem - _pool_bytes_per_block(groups) if groups else avail_mem
+-        for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
+-    ]
+-
+     if vllm_config.model_config.original_max_model_len == -1:
+-        _auto_fit_max_model_len(vllm_config, projected_groups_per_worker, check_memory)
++        _auto_fit_max_model_len(
++            vllm_config, projected_groups_per_worker, available_memory
++        )
+ 
+     # Check if the available memory is enough per worker.
+-    for groups, avail_mem in zip(projected_groups_per_worker, check_memory):
++    for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
+         if not groups:
+             continue
+         _check_enough_kv_cache_memory(
+@@ -2334,6 +2371,13 @@ def get_kv_cache_configs(
+             vllm_config.model_config.max_model_len,
+             partial(_estimate_max_model_len_from_groups, vllm_config, groups),
+         )
++        if (
++            override is not None
++            and _max_blocks_from_groups(vllm_config, groups) > override
++        ):
++            raise ValueError(
++                "num_gpu_blocks_override cannot hold a maximum-length request"
++            )
+ 
+     kv_cache_configs: list[KVCacheConfig] = []
+     for projected_groups, kv_cache_spec_one_worker, available_memory_one_worker in zip(
+@@ -2361,7 +2405,7 @@ def get_kv_cache_configs(
+         # strides and offsets stay consistent with the shrunken allocation.
+         groups = kv_cache_config.kv_cache_groups
+         kv_cache_configs[i] = get_kv_cache_config_from_groups(
+-            vllm_config, groups, min_num_blocks * _pool_bytes_per_block(groups)
++            vllm_config, groups, available_memory[i], num_blocks=min_num_blocks
+         )
+ 
+     return kv_cache_configs
 diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
-index c9d969cd347b34b6b3b69110fc83a52d2b0f8606..b08af4c9f48a90289407e467f351c5637b5301a8 100644
+index c9d969cd347b34b6b3b69110fc83a52d2b0f8606..a3b9e737ca732dac9de2291cc4dd7a893c579dbf 100644
 --- a/vllm/v1/core/sched/output.py
 +++ b/vllm/v1/core/sched/output.py
-@@ -287,6 +287,7 @@ class SchedulerOutput:
+@@ -287,6 +287,10 @@ class SchedulerOutput:
  
      # CoW copies to apply after zeroing new blocks and before forward.
      kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
-+    pp_block_generations: list[int] | None = None
++    # Migration epoch, delta version, and the newest allocation generation per ID.
++    pp_block_generations: tuple[int, int, dict[int, int]] | None = None
++    # Half-open physical KV slot ranges written by this scheduled step.
++    pp_kv_dirty_ranges: list[tuple[int, int]] | None = None
  
      # Scheduler-local; always None by the time this reaches a worker.
      kv_connector_block_state: KVConnectorBlockState | None = None
-@@ -294,6 +295,20 @@ class SchedulerOutput:
+@@ -294,6 +298,20 @@ class SchedulerOutput:
      # Dynamic speculative decoding: optimal K chosen by scheduler.
      # Number of spec tokens to schedule for the next step.
      num_spec_tokens_to_schedule: int = 0
@@ -8871,15 +10759,16 @@ index c9d969cd347b34b6b3b69110fc83a52d2b0f8606..b08af4c9f48a90289407e467f351c563
      @classmethod
      def make_empty(cls) -> "SchedulerOutput":
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f89a2089f3 100644
+index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..24d4a832b3b43d62b6bd153fa503a7bbd4fc4fd7 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -1,12 +1,16 @@
+@@ -1,12 +1,17 @@
  # SPDX-License-Identifier: Apache-2.0
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  import itertools
 +import json
 +import os
++import pickle
  import time
  from collections import defaultdict, deque
  from collections.abc import Iterable
@@ -8891,7 +10780,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
  from vllm.compilation.cuda_graph import CUDAGraphStat
  from vllm.config import KVEventsConfig, VllmConfig
  from vllm.distributed.ec_transfer.ec_connector.base import (
-@@ -93,6 +97,13 @@ class Scheduler(SchedulerInterface):
+@@ -93,6 +98,13 @@ class Scheduler(SchedulerInterface):
          self.kv_events_config = vllm_config.kv_events_config
          self.parallel_config = vllm_config.parallel_config
          self.log_stats = log_stats
@@ -8905,7 +10794,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
          self.observability_config = vllm_config.observability_config
          self.spec_decode_metrics_level = (
              self.observability_config.per_request_spec_decode_metrics
-@@ -123,6 +134,115 @@ class Scheduler(SchedulerInterface):
+@@ -123,6 +135,115 @@ class Scheduler(SchedulerInterface):
              if self.scheduler_config.max_num_scheduled_tokens is not None
              else self.scheduler_config.max_num_batched_tokens
          )
@@ -9021,7 +10910,29 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
          self.max_model_len = vllm_config.model_config.max_model_len
          self.enable_kv_cache_events = (
              self.kv_events_config is not None
-@@ -377,6 +497,9 @@ class Scheduler(SchedulerInterface):
+@@ -205,6 +326,21 @@ class Scheduler(SchedulerInterface):
+         # requests so that they can free the cached states for those requests.
+         # This is flushed at the end of each scheduling step.
+         self.finished_req_ids: set[str] = set()
++        self._pp_generation_epoch = 0
++        self._pp_generation_version = 0
++        self.pp_diagnostics = (
++            dict.fromkeys(
++                (
++                    "generation_full_scans",
++                    "generation_payload_bytes",
++                    "scheduler_steps",
++                    "scheduler_step_ns",
++                ),
++                0,
++            )
++            if envs.VLLM_PP_RECONFIGURE_DIAGNOSTICS
++            else None
++        )
+ 
+         # IDs of requests preempted since the last call to schedule().
+         self.reset_preempted_req_ids: set[str] = set()
+@@ -377,6 +513,9 @@ class Scheduler(SchedulerInterface):
              # schedule() frees the blocks (async scheduling race).
              self._re_block_ids: dict[str, list[int]] = {}
  
@@ -9031,10 +10942,62 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
          self._pause_state: PauseState = PauseState.UNPAUSED
  
          # In-flight requests still prefilling (prefill chunks + in-progress
-@@ -499,6 +622,15 @@ class Scheduler(SchedulerInterface):
+@@ -498,7 +637,67 @@ class Scheduler(SchedulerInterface):
+             num_new_tokens -= self.num_prefill_lookahead - remaining
          return max(num_new_tokens, 0)
  
++    def begin_pp_generation_tracking(self) -> tuple[int, list[int]]:
++        pool = self.kv_cache_manager.block_pool
++        if pool.pp_generation_changes is not None:
++            raise RuntimeError("KV generation tracking already active")
++        self._pp_generation_epoch += 1
++        self._pp_generation_version = 0
++        snapshot = [block.allocation_generation for block in pool.blocks]
++        if self.pp_diagnostics is not None:
++            self.pp_diagnostics["generation_full_scans"] += 1
++            self.pp_diagnostics["generation_payload_bytes"] += len(
++                pickle.dumps(snapshot, protocol=pickle.HIGHEST_PROTOCOL)
++            )
++        pool.pp_generation_changes = {}
++        return self._pp_generation_epoch, snapshot
++
++    def end_pp_generation_tracking(self) -> None:
++        self.kv_cache_manager.block_pool.pp_generation_changes = None
++
++    def _take_pp_generation_delta(self) -> tuple[int, int, dict[int, int]]:
++        pool = self.kv_cache_manager.block_pool
++        changes = pool.pp_generation_changes
++        assert changes
++        pool.pp_generation_changes = {}
++        self._pp_generation_version += 1
++        delta = (self._pp_generation_epoch, self._pp_generation_version, changes)
++        if self.pp_diagnostics is not None:
++            self.pp_diagnostics["generation_payload_bytes"] += len(
++                pickle.dumps(delta, protocol=pickle.HIGHEST_PROTOCOL)
++            )
++        return delta
++
++    def _pp_kv_dirty_ranges(self, num_scheduled_tokens):
++        manager = self.kv_cache_manager
++        (group,) = manager.kv_cache_config.kv_cache_groups
++        block_size = group.kv_cache_spec.block_size
++        ranges = []
++        for req_id, count in num_scheduled_tokens.items():
++            # Online reconfiguration uses a single full-attention group with
++            # speculative decoding disabled, so these positions match MRv2.
++            position = self.requests[req_id].num_computed_tokens
++            (blocks,) = manager.get_blocks(req_id).blocks
++            end = position + count
++            while position < end:
++                block, offset = divmod(position, block_size)
++                length = min(end - position, block_size - offset)
++                slot = blocks[block].block_id * block_size + offset
++                ranges.append((slot, slot + length))
++                position += length
++        return ranges
++
      def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
++        started = time.perf_counter_ns() if self.pp_diagnostics is not None else 0
 +        gate = self.migration_admission_gate
 +        if gate.status()["enabled"]:
 +            gate.observe(
@@ -9047,7 +11010,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
          self.current_step += 1
          # NOTE(woosuk) on the scheduling algorithm:
          # There's no "decoding phase" nor "prefill phase" in the scheduler.
-@@ -522,6 +654,143 @@ class Scheduler(SchedulerInterface):
+@@ -522,6 +721,143 @@ class Scheduler(SchedulerInterface):
          spec = self.vllm_config.speculative_config
          draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
          input_budget = self.scheduler_config.max_num_batched_tokens
@@ -9191,7 +11154,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
          if self._pause_state == PauseState.PAUSED_ALL:
              # Do not schedule any requests when paused.
              token_budget = 0
-@@ -607,6 +876,32 @@ class Scheduler(SchedulerInterface):
+@@ -607,6 +943,32 @@ class Scheduler(SchedulerInterface):
                  num_new_tokens = self._mamba_block_aligned_split(
                      request, num_new_tokens
                  )
@@ -9224,7 +11187,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
  
              # Schedule encoder inputs.
              encoder_inputs_to_schedule = None
-@@ -726,6 +1021,8 @@ class Scheduler(SchedulerInterface):
+@@ -726,6 +1088,8 @@ class Scheduler(SchedulerInterface):
              num_scheduled_tokens[request_id] = num_new_tokens
              token_budget -= num_new_tokens
              input_budget -= num_new_tokens + draft_slots
@@ -9233,7 +11196,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
              req_index += 1
  
              # Speculative decode related.
-@@ -772,7 +1069,16 @@ class Scheduler(SchedulerInterface):
+@@ -772,7 +1136,16 @@ class Scheduler(SchedulerInterface):
              assert len(scheduled_loras) <= self.lora_config.max_loras
  
          # Next, schedule the WAITING requests.
@@ -9251,7 +11214,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
              step_skipped_waiting = create_request_queue(self.policy)
  
              while (self.waiting or self.skipped_waiting) and token_budget > 0:
-@@ -788,6 +1094,31 @@ class Scheduler(SchedulerInterface):
+@@ -788,6 +1161,31 @@ class Scheduler(SchedulerInterface):
                  assert request_queue is not None
  
                  request = request_queue.peek_request()
@@ -9283,7 +11246,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
                  request_id = request.request_id
  
                  # try to promote blocked statuses while traversing skipped queue.
-@@ -997,6 +1328,12 @@ class Scheduler(SchedulerInterface):
+@@ -997,6 +1395,12 @@ class Scheduler(SchedulerInterface):
  
                      num_new_tokens = min(num_new_tokens, request_token_budget)
                      assert num_new_tokens > 0
@@ -9296,7 +11259,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
  
                      # Apply Mamba alignment before encoder caps.
                      if self.need_mamba_block_aligned_split:
-@@ -1179,6 +1516,8 @@ class Scheduler(SchedulerInterface):
+@@ -1179,6 +1583,8 @@ class Scheduler(SchedulerInterface):
                  num_scheduled_tokens[request_id] = num_new_tokens
                  token_budget -= num_new_tokens
                  input_budget -= num_new_tokens + draft_slots
@@ -9305,16 +11268,24 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
                  request.status = RequestStatus.RUNNING
                  request.num_computed_tokens = num_computed_tokens
                  if pad_spec_decode:
-@@ -1351,9 +1690,20 @@ class Scheduler(SchedulerInterface):
+@@ -1332,6 +1738,7 @@ class Scheduler(SchedulerInterface):
+                 scheduled_encoder_inputs
+             )
+ 
++        generation_changes = self.kv_cache_manager.block_pool.pp_generation_changes
+         scheduler_output = SchedulerOutput(
+             scheduled_new_reqs=new_reqs_data,
+             scheduled_cached_reqs=cached_reqs_data,
+@@ -1351,9 +1758,20 @@ class Scheduler(SchedulerInterface):
              new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
              has_sync_kv_loads=has_sync_kv_loads,
              kv_cache_block_copies=pending_kv_cache_block_copies,
 +            pp_block_generations=(
-+                [
-+                    b.allocation_generation
-+                    for b in self.kv_cache_manager.block_pool.blocks
-+                ]
-+                if envs.VLLM_PP_RECONFIGURE_ONLINE
++                self._take_pp_generation_delta() if generation_changes else None
++            ),
++            pp_kv_dirty_ranges=(
++                self._pp_kv_dirty_ranges(num_scheduled_tokens)
++                if generation_changes is not None and num_scheduled_tokens
 +                else None
 +            ),
              kv_connector_block_state=kv_connector_block_state,
@@ -9326,7 +11297,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
          )
  
          # NOTE(Kuntai): this function is designed for multiple purposes:
-@@ -1379,10 +1729,153 @@ class Scheduler(SchedulerInterface):
+@@ -1379,10 +1797,156 @@ class Scheduler(SchedulerInterface):
          if self.defer_block_free and total_num_scheduled_tokens > 0:
              self.sched_step_seq += 1
  
@@ -9382,6 +11353,9 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
 +                self._pp_trace_f.write(json.dumps(rec, separators=(",", ":")) + "\n")
 +            except Exception:  # noqa: BLE001
 +                pass
++        if self.pp_diagnostics is not None:
++            self.pp_diagnostics["scheduler_steps"] += 1
++            self.pp_diagnostics["scheduler_step_ns"] += time.perf_counter_ns() - started
          return scheduler_output
  
 +    # --- hetvllm-fork helpers ------------------------------------------------
@@ -9480,7 +11454,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
      def _build_kv_connector_meta(
          self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
      ) -> KVConnectorMetadata:
-@@ -1578,7 +2071,11 @@ class Scheduler(SchedulerInterface):
+@@ -1578,7 +2142,11 @@ class Scheduler(SchedulerInterface):
                  resumed_req_ids.add(req_id)
              if not self.use_v2_model_runner:  # noqa: SIM102
                  if req_id not in self.prev_step_scheduled_req_ids:
@@ -9493,7 +11467,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
              new_block_ids.append(
                  req_to_new_blocks[req_id].get_block_ids(allow_none=True)
              )
-@@ -1804,6 +2301,14 @@ class Scheduler(SchedulerInterface):
+@@ -1804,6 +2372,14 @@ class Scheduler(SchedulerInterface):
          scheduler_output: SchedulerOutput,
          model_runner_output: ModelRunnerOutput,
      ) -> dict[int, EngineCoreOutputs]:
@@ -9508,7 +11482,7 @@ index 83ed59799ebf9fc9eda655147404bcbb7a3b9778..ed54d5c72bbb85723e4fe14ccfac75f8
          sampled_token_ids = model_runner_output.sampled_token_ids
          logprobs = model_runner_output.logprobs
          prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
-@@ -1957,6 +2462,9 @@ class Scheduler(SchedulerInterface):
+@@ -1957,6 +2533,9 @@ class Scheduler(SchedulerInterface):
                  new_token_ids, stopped = self._update_request_with_output(
                      request, new_token_ids, is_stale=output_is_stale
                  )
@@ -9531,7 +11505,7 @@ index 5ae9ee0cac83d5c1431b3fa83b44a524d3fa99a9..d070fa489c1d55578ebde408ba2fafca
  
  class EngineCoreOutputs(
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index c734e67229c128655c221974a400133ec2e5c0f9..6b05a02a5acb44479bdd2731ad8338c1a12f8cf2 100644
+index c734e67229c128655c221974a400133ec2e5c0f9..1a2a20722f76aeb8e4134a1b2f3e57d3ca10fe98 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -1,6 +1,7 @@
@@ -9663,7 +11637,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..6b05a02a5acb44479bdd2731ad8338c1
  
          # Undo the gc.freeze() from __init__ so that the objects allocated
          # during engine startup (model weights, KV caches, etc.) become
-@@ -981,6 +1052,266 @@ class EngineCore:
+@@ -981,6 +1052,282 @@ class EngineCore:
      def set_weight_version(self, weight_version: str) -> None:
          self._weight_version = weight_version
  
@@ -9754,6 +11728,15 @@ index c734e67229c128655c221974a400133ec2e5c0f9..6b05a02a5acb44479bdd2731ad8338c1
 +                for worker in workers
 +            ]
 +        return state
++
++    def molink_diagnostics(self):
++        from vllm.v1.core.sched.scheduler import Scheduler
++
++        scheduler = cast(Scheduler, self.scheduler)
++        return {
++            "scheduler": scheduler.pp_diagnostics,
++            "workers": self.collective_rpc("molink_diagnostics"),
++        }
 +
 +    def molink_output_counter(self):
 +        return {
@@ -9850,32 +11833,39 @@ index c734e67229c128655c221974a400133ec2e5c0f9..6b05a02a5acb44479bdd2731ad8338c1
 +            self._molink_resource_next = now + self._molink_resource_interval
 +
 +    def molink_migrate(self, action, boundary=None, log_dir=None):
++        from vllm.v1.core.sched.scheduler import Scheduler
++
 +        if action not in (
 +            "describe",
 +            "prepare_live",
-+            "start_live",
-+            "start_history",
 +            "progress_live",
 +            "prepared_live",
 +            "start_cleanup",
 +            "cleanup_progress",
 +        ) and (self.scheduler.pause_state != PauseState.PAUSED_ALL or self.batch_queue):
 +            raise ValueError("migration requires a completed keep pause")
-+        if (
-+            action in ("start_live", "start_history", "load_and_transfer")
-+            and envs.VLLM_PP_RECONFIGURE_ONLINE
-+        ):
++        online = envs.VLLM_PP_RECONFIGURE_ONLINE
++        scheduler = cast(Scheduler, self.scheduler)
++        if online and action in ("start_live", "start_history", "load_and_transfer"):
 +            from vllm.distributed.pp_reconfigure.resize import required_migration_blocks
-+            from vllm.v1.core.sched.scheduler import Scheduler
 +
-+            pool = cast(Scheduler, self.scheduler).kv_cache_manager.block_pool
++            pool = scheduler.kv_cache_manager.block_pool
++            block_ids = required_migration_blocks(pool)
++            epoch, snapshot = scheduler.begin_pp_generation_tracking()
 +            boundary = {
-+                "block_ids": required_migration_blocks(pool),
-+                "generations": [b.allocation_generation for b in pool.blocks],
++                "block_ids": block_ids,
++                "generations": snapshot,
++                "generation_epoch": epoch,
 +            }
 +        results: list[dict[str, Any]] = self.collective_rpc(
 +            "molink_migrate", args=(action, boundary, log_dir)
 +        )
++        if (
++            online
++            and action in ("sync_live", "load_and_transfer", "rollback")
++            and all(r["ok"] for r in results)
++        ):
++            scheduler.end_pp_generation_tracking()
 +        if action in ("commit", "rollback") and all(r["ok"] for r in results):
 +            partitions = {r["partition"] for r in results}
 +            if len(partitions) != 1:
@@ -9930,7 +11920,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..6b05a02a5acb44479bdd2731ad8338c1
      def get_weight_version(self) -> str:
          """Return the latest committed weight version."""
          return self._weight_version
-@@ -1411,6 +1742,7 @@ class EngineCoreProc(EngineCore):
+@@ -1411,6 +1758,7 @@ class EngineCoreProc(EngineCore):
      def run_busy_loop(self):
          """Core busy loop of the EngineCore."""
          while self._handle_shutdown():
@@ -9938,7 +11928,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..6b05a02a5acb44479bdd2731ad8338c1
              # 1) Poll the input queue until there is work to do.
              self._process_input_queue()
              # Publish request counts before and after GPU step to ensure freshness.
-@@ -1439,6 +1771,7 @@ class EngineCoreProc(EngineCore):
+@@ -1439,6 +1787,7 @@ class EngineCoreProc(EngineCore):
  
          waited = False
          while not self.has_work() and self.is_running():
@@ -9946,7 +11936,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..6b05a02a5acb44479bdd2731ad8338c1
              # Notify callbacks waiting for engine to become idle.
              self._notify_idle_state_callbacks()
              if self.input_queue.empty():
-@@ -1450,7 +1783,15 @@ class EngineCoreProc(EngineCore):
+@@ -1450,7 +1799,15 @@ class EngineCoreProc(EngineCore):
                      waited = True
              block = self.process_input_queue_block
              try:
@@ -9963,7 +11953,7 @@ index c734e67229c128655c221974a400133ec2e5c0f9..6b05a02a5acb44479bdd2731ad8338c1
                  self._handle_client_request(*req)
              except queue.Empty:
                  break
-@@ -1616,6 +1957,12 @@ class EngineCoreProc(EngineCore):
+@@ -1616,6 +1973,12 @@ class EngineCoreProc(EngineCore):
          except Exception as e:
              logger.exception("Invocation of %s method failed", name)
              output.failure_message = f"Call to {name} method failed: {str(e)}"
@@ -10043,7 +12033,7 @@ index 0ee05328c9c54997eb54a34864a02d3b83a89636..4110fbdedaadc3c7a4c792975cfbc6be
  
          # Run model.
 diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
-index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..421da34c7a98ff51d3da153827e4169224ce772f 100644
+index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..1d8ee6d083ec30e9cc73c32b5eb7a741098e230f 100644
 --- a/vllm/v1/worker/gpu_worker.py
 +++ b/vllm/v1/worker/gpu_worker.py
 @@ -3,13 +3,15 @@
@@ -10377,7 +12367,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..421da34c7a98ff51d3da153827e41692
              tensor_dict, comm_handles, comm_postprocess = (
                  get_pp_group().irecv_tensor_dict(
                      all_gather_group=get_tp_group(),
-@@ -1165,20 +1389,76 @@ class Worker(WorkerBase):
+@@ -1165,20 +1389,77 @@ class Worker(WorkerBase):
                  comm_handles=comm_handles,
                  comm_postprocess=comm_postprocess,
              )
@@ -10401,12 +12391,13 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..421da34c7a98ff51d3da153827e41692
 +                    "GPUModelRunnerV2", self.model_runner
 +                )._molink_compute_events = events
          with self.annotate_profile(scheduler_output):
-+            if live := getattr(self, "_pp_reconfigure", None):
++            live = getattr(self, "_pp_reconfigure", None)
++            if live is not None and live.active:
 +                live.begin_compute()
              output = self.model_runner.execute_model(
                  scheduler_output, intermediate_tensors
              )
-+            if live is not None:
++            if live is not None and live.active:
 +                live.end_compute()
 +            if events is not None:
 +                if self.use_v2_model_runner:
@@ -10454,7 +12445,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..421da34c7a98ff51d3da153827e41692
                  return output
  
          assert isinstance(output, IntermediateTensors)
-@@ -1188,16 +1468,50 @@ class Worker(WorkerBase):
+@@ -1188,16 +1469,50 @@ class Worker(WorkerBase):
              and not get_pp_group().is_last_rank
          )
  
@@ -10509,7 +12500,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..421da34c7a98ff51d3da153827e41692
          return None
  
      def take_draft_token_ids(self) -> DraftTokenIds | None:
-@@ -1233,7 +1547,14 @@ class Worker(WorkerBase):
+@@ -1233,7 +1548,14 @@ class Worker(WorkerBase):
                          self.profiler_config,
                          worker_name=trace_name,
                          local_rank=self.local_rank,
@@ -10525,7 +12516,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..421da34c7a98ff51d3da153827e41692
                      )
                      logger.debug(
                          "Starting torch profiler with trace name: %s", trace_name
-@@ -1267,6 +1588,25 @@ class Worker(WorkerBase):
+@@ -1267,6 +1589,48 @@ class Worker(WorkerBase):
                      # Recreate it so the next profile_prefix is honored.
                      self.profiler = None
  
@@ -10537,11 +12528,34 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..421da34c7a98ff51d3da153827e41692
 +    def molink_monitor(self):
 +        from vllm.distributed.pp_reconfigure.monitor import StageMonitor
 +
-+        if not hasattr(self, "_molink_monitor"):
-+            self._molink_monitor = StageMonitor()
++        monitor = getattr(self, "_molink_monitor", None)
++        if monitor is None:
++            monitor = StageMonitor()
 +        assert self.device is not None
 +        with torch.accelerator.device_index(self.device.index):
-+            return self._molink_monitor.snapshot(self, timings=False)
++            return monitor.snapshot(self, timings=False)
++
++    def molink_diagnostics(self):
++        snapshot = self.molink_monitor()
++        live = getattr(self, "_pp_reconfigure", None)
++        monitor = getattr(self, "_molink_resource_monitor", None)
++        counters = (
++            live.channel.group.pp_reconfigure_counters if live is not None else None
++        )
++        return {
++            "stage": snapshot["stage"],
++            "num_blocks": snapshot["num_blocks"],
++            "kv_logical_bytes": snapshot["kv_logical_bytes"],
++            "kv_physical_bytes": snapshot["kv_physical_bytes"],
++            "allocator_reserved_bytes": snapshot["torch_reserved_bytes"],
++            "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device),
++            "peak_reserved_bytes": torch.cuda.max_memory_reserved(self.device),
++            "monitor_samples": monitor.samples if monitor is not None else 0,
++            "communication_state": live.channel.state.name
++            if live is not None
++            else None,
++            **(counters or {}),
++        }
 +
 +    def _molink_sample_resources(self):
 +        assert self.device is not None
@@ -10551,7 +12565,7 @@ index 65ea862ed7c0a21fb7700c93a7e298e1ac1b4a83..421da34c7a98ff51d3da153827e41692
      def execute_dummy_batch(self) -> None:
          num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
          self.model_runner._dummy_run(num_tokens, uniform_decode=True)
-@@ -1432,6 +1772,8 @@ class Worker(WorkerBase):
+@@ -1432,6 +1796,8 @@ class Worker(WorkerBase):
              self.model_runner.reset_lora_state()
  
      def shutdown(self) -> None:
