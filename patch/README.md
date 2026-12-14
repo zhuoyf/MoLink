@@ -2,10 +2,10 @@
 
 - **基线**：上游 vLLM `v0.29.0`，commit `98dff2a81d747d1dba01a47f939f48c3526d4206`
   （https://github.com/vllm-project/vllm）。
-- **补丁**：`hetvllm-vllm-v0.29.0.patch`（`git diff --binary`，含运行时代码与回归测试，
+- **补丁**：`hetvllm-vllm-v0.29.0.patch`（`git diff --binary --full-index`，含运行时代码与回归测试，
   逐文件统计见 `DIFFSTAT.txt`）。
-- **Runtime 来源**：MoLink Runtime 的 `feat/dynamic-pp-window-scheduling` 分支，commit `100742ca61105011731ae92ab66a4c394c21395c`。
-  补丁应用后的 Git tree 为 `0854062cf86f32c57b9123a6c6fdf283b13bd592`。
+- **Runtime 来源**：MoLink Runtime 的 `refactor/trim-molink-runtime` 分支，commit `30d486dc2f6137d1cbc23cd115f92e673ab950bc`。
+  补丁应用后的 Git tree 为 `6b3a63fe0b2dea190b25f57d71217d108a25bced`。
 - 2026-11-15 的基础版本验证见
   [`dynamic-pp-release-0.29.0.json`](../data/validation/dynamic-pp-release-0.29.0.json)。
 - 旧版链路功能的升级验证记录见
